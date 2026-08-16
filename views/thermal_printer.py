@@ -16,12 +16,12 @@ from utils.payment_breakdown import resolve_payment_breakdown
 
 try:
     from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
-    from PySide6.QtGui import QTextDocument, QPageSize, QPageLayout, QPainter
-    from PySide6.QtCore import QSizeF, QMarginsF, QRectF
+    from PySide6.QtGui import QTextDocument, QPageSize, QPageLayout
+    from PySide6.QtCore import QSizeF, QMarginsF
 except ImportError:
     from PyQt6.QtPrintSupport import QPrinter, QPrinterInfo
-    from PyQt6.QtGui import QTextDocument, QPageSize, QPageLayout, QPainter
-    from PyQt6.QtCore import QSizeF, QMarginsF, QRectF
+    from PyQt6.QtGui import QTextDocument, QPageSize, QPageLayout
+    from PyQt6.QtCore import QSizeF, QMarginsF
 
 
 def _safe_shop_info(sale_data: dict[str, Any]) -> dict[str, str]:
@@ -418,7 +418,7 @@ def print_thermal_receipt(
         Tuple of (success: bool, message: str)
     """
     try:
-        saved_printer_name = (printer_name or "").strip() or _resolve_printer_name("thermal")
+        saved_printer_name = ((printer_name or "").strip() or _resolve_printer_name("thermal")).strip()
         selected_thermal_printer_name = saved_printer_name
 
         target_printer_info = None
@@ -444,16 +444,23 @@ def print_thermal_receipt(
         # Generate HTML content
         html_content = generate_thermal_receipt_html(sale_data)
 
-        # Use screen resolution for thermal output so the printer layout matches
-        # the printable 80mm roll width and avoids the downscale that shrinks the
-        # text into a faded unreadable block.
+        # Route the document to the thermal printer at its native resolution.
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
 
         # Route explicitly to the configured thermal printer hardware when available.
         if selected_thermal_printer_name:
             printer.setPrinterName(selected_thermal_printer_name)
 
-        page_size = QPageSize(QSizeF(82, 3276), QPageSize.Unit.Millimeter)
+        # 80mm thermal roll with zero margins. The printer page and the document
+        # must share the same width so QTextDocument.print_() lays the receipt out
+        # across the full roll. The previous code painted a hardcoded 270-unit
+        # text width onto a HighResolution device, which squashed the receipt into
+        # a narrow, unreadable column on the left half of the paper.
+        page_width_mm = 80.0
+        page_height_mm = 3276.0
+        mm_to_point = 72.0 / 25.4
+
+        page_size = QPageSize(QSizeF(page_width_mm, page_height_mm), QPageSize.Unit.Millimeter)
         page_layout = QPageLayout(
             page_size,
             QPageLayout.Orientation.Portrait,
@@ -467,14 +474,10 @@ def print_thermal_receipt(
 
         document = QTextDocument()
         document.setDocumentMargin(0)
-        document.setTextWidth(270)
         document.setHtml(html_content)
-
-        painter = QPainter(printer)
-        try:
-            document.drawContents(painter, QRectF(0, 0, 270, 3276))
-        finally:
-            painter.end()
+        document.setPageSize(QSizeF(page_width_mm * mm_to_point, page_height_mm * mm_to_point))
+        document.setTextWidth(page_width_mm * mm_to_point)
+        document.print_(printer)
 
         return True, f"Thermal receipt printed successfully to {selected_thermal_printer_name}"
 
