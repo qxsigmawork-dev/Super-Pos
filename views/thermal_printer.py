@@ -107,14 +107,9 @@ def save_thermal_layout_settings(settings: Mapping[str, Any]) -> dict[str, float
 from utils.db_path_resolver import get_resource_path
 from utils.payment_breakdown import resolve_payment_breakdown
 
-try:
-    from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
-    from PySide6.QtGui import QTextDocument, QPageSize, QPageLayout
-    from PySide6.QtCore import QSizeF, QMarginsF
-except ImportError:
-    from PyQt6.QtPrintSupport import QPrinter, QPrinterInfo
-    from PyQt6.QtGui import QTextDocument, QPageSize, QPageLayout
-    from PyQt6.QtCore import QSizeF, QMarginsF
+from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
+from PySide6.QtGui import QTextDocument, QPageSize, QPageLayout
+from PySide6.QtCore import QSizeF, QMarginsF
 
 
 def _safe_shop_info(sale_data: dict[str, Any]) -> dict[str, str]:

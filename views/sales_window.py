@@ -25,30 +25,18 @@ from views.thermal_printer import print_thermal_receipt, load_thermal_layout_set
 from views.thermal_preview_dialog import ThermalReceiptPreviewDialog
 from utils.db_path_resolver import get_resource_path
 
-try:
-    from PySide6.QtCore import Qt, QEvent, QTimer
-    from PySide6.QtGui import QPageSize, QTextDocument
-    from PySide6.QtPrintSupport import QPrintDialog, QPrinter
-    from PySide6.QtWidgets import (
-        QAbstractItemView, QApplication, QButtonGroup, QComboBox, QCompleter, QDialog, QDialogButtonBox,
-        QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-        QLineEdit, QMessageBox, QPushButton, QRadioButton, QStyledItemDelegate,
-        QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QMenu, QAbstractSpinBox, QDoubleSpinBox,
-        QInputDialog,
-    )
-    from PySide6.QtGui import QAction, QKeySequence
-except ImportError:
-    from PyQt6.QtCore import Qt, QEvent, QTimer
-    from PyQt6.QtGui import QPageSize, QTextDocument
-    from PyQt6.QtPrintSupport import QPrintDialog, QPrinter
-    from PyQt6.QtWidgets import (
-        QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox,
-        QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-        QLineEdit, QMessageBox, QPushButton, QRadioButton, QStyledItemDelegate,
-        QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QMenu, QAbstractSpinBox, QDoubleSpinBox,
-        QInputDialog,
-    )
-    from PyQt6.QtGui import QAction, QKeySequence
+# This project targets PySide6, and the PyQt6 branch was causing unresolved-import
+# warnings in Pylance even though the runtime code never uses that toolkit here.
+from PySide6.QtCore import Qt, QEvent, QTimer
+from PySide6.QtGui import QAction, QKeySequence, QPageSize, QTextDocument
+from PySide6.QtPrintSupport import QPrintDialog, QPrinter
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QButtonGroup, QComboBox, QCompleter, QDialog, QDialogButtonBox,
+    QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QLineEdit, QMessageBox, QPushButton, QRadioButton, QStyledItemDelegate,
+    QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QMenu, QAbstractSpinBox, QDoubleSpinBox,
+    QInputDialog,
+)
 
 from utils.auto_select_inputs import enable_auto_select, install_numeric_input_auto_select
 from utils.hardware_manager import HardwareManager
