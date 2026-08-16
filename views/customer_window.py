@@ -2,8 +2,13 @@
 from __future__ import annotations
 
 import sqlite3
+import time
+import webbrowser
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
+
+from PySide6.QtCore import QThread, QObject, Signal
 
 from utils.db_path_resolver import get_resource_path
 
@@ -30,6 +35,44 @@ except ImportError:
     )
 
 from utils.pdf_utils import export_html_to_pdf
+from utils.whatsapp_service import send_whatsapp_message
+
+
+class BroadcastReminderWorker(QObject):
+    """Worker that sends one WhatsApp reminder at a time for overdue khata balances."""
+    status_updated = Signal(str)
+    finished = Signal(int)
+
+    def __init__(self, customer_rows: list[dict], interval_seconds: float = 1.5):
+        super().__init__()
+        self.customer_rows = customer_rows
+        self.interval_seconds = interval_seconds
+
+    def run(self):
+        total = len(self.customer_rows)
+        for index, customer in enumerate(self.customer_rows, start=1):
+            phone = customer.get("phone")
+            digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+            if not digits:
+                continue
+            if len(digits) == 10 and digits.startswith("3"):
+                formatted = f"92{digits}"
+            elif len(digits) == 11 and digits.startswith("03"):
+                formatted = f"92{digits[1:]}"
+            elif len(digits) == 12 and digits.startswith("923"):
+                formatted = digits
+            else:
+                continue
+            balance = float(customer.get("balance") or 0.0)
+            message = (
+                f"Muhtaram {customer.get('name', 'Customer')}, aap ka Super Stationers khata baqaya Rs. "
+                f"{balance:,.0f} hai. Kripya jaldi ada karen. Shukriya!"
+            )
+            send_whatsapp_message(formatted, message)
+            self.status_updated.emit(f"Sending {index}/{total} reminders...")
+            if index < total:
+                time.sleep(self.interval_seconds)
+        self.finished.emit(total)
 
 
 class CustomerEditDialog(QDialog):
@@ -188,8 +231,10 @@ class CustomerWindow(QWidget):
         self.previous_credit_button = QPushButton("Add Previous Udhar"); self.previous_credit_button.clicked.connect(self.add_previous_credit); self.previous_credit_button.setEnabled(False)
         self.receive_payment_button = QPushButton("Receive Payment"); self.receive_payment_button.clicked.connect(self.receive_payment); self.receive_payment_button.setEnabled(False)
         self.export_pdf_button = QPushButton("Export PDF Statement"); self.export_pdf_button.clicked.connect(self.export_pdf_statement); self.export_pdf_button.setEnabled(False)
+        self.send_reminder_button = QPushButton("Send WhatsApp Reminder"); self.send_reminder_button.clicked.connect(self.send_customer_whatsapp_reminder); self.send_reminder_button.setEnabled(False)
+        self.btn_broadcast_all = QPushButton("📢 Send Reminder to ALL"); self.btn_broadcast_all.clicked.connect(self.broadcast_all_khata_reminders)
         detail_layout.addWidget(self.customer_name_label); detail_layout.addWidget(self.customer_summary_label)
-        ledger_actions.addWidget(self.previous_credit_button); ledger_actions.addWidget(self.receive_payment_button); ledger_actions.addWidget(self.export_pdf_button); detail_layout.addLayout(ledger_actions)
+        ledger_actions.addWidget(self.previous_credit_button); ledger_actions.addWidget(self.receive_payment_button); ledger_actions.addWidget(self.export_pdf_button); ledger_actions.addWidget(self.send_reminder_button); ledger_actions.addWidget(self.btn_broadcast_all); detail_layout.addLayout(ledger_actions)
         detail_layout.addWidget(QLabel("TRANSACTION HISTORY"))
         self.ledger_table = QTableWidget(0, 6); self.ledger_table.setHorizontalHeaderLabels(("Date", "Invoice #", "Total Bill", "Paid Cash", "Remaining Added to Khata", "Running Balance")); self.ledger_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.ledger_table.setShowGrid(True); self.ledger_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         # Allow actions on the ledger table (right-click) such as deleting a transaction
@@ -197,6 +242,9 @@ class CustomerWindow(QWidget):
         delete_txn_action = QAction("Delete Transaction", self)
         delete_txn_action.triggered.connect(self.delete_selected_ledger_entry)
         self.ledger_table.addAction(delete_txn_action)
+        self.status_label = QLabel("Ready")
+        self.status_label.setStyleSheet("color: #1D4ED8; font-weight: 600;")
+        detail_layout.addWidget(self.status_label)
         detail_layout.addWidget(self.ledger_table, 1); splitter.addWidget(detail); splitter.setSizes([650, 550]); root.addWidget(splitter, 1)
 
     def _create_customer_actions(self):
@@ -207,6 +255,63 @@ class CustomerWindow(QWidget):
         delete_action = QAction("Delete Customer", self)
         delete_action.triggered.connect(self.delete_selected_customer)
         self.customer_table.addAction(delete_action)
+
+    def send_customer_whatsapp_reminder(self) -> None:
+        """Send a single WhatsApp reminder for the selected customer's outstanding balance."""
+        if self.selected_customer_id is None:
+            return
+        customer = self.connection.execute("SELECT name, phone FROM customers WHERE id = ?", (self.selected_customer_id,)).fetchone()
+        if customer is None:
+            return
+        balance = 0.0
+        balance_row = self.connection.execute("SELECT COALESCE(SUM(debit - credit), 0) AS balance FROM customer_ledger WHERE customer_id = ?", (self.selected_customer_id,)).fetchone()
+        if balance_row and balance_row["balance"] is not None:
+            balance = float(balance_row["balance"])
+        if balance <= 0:
+            self.status_label.setText("Selected customer has no outstanding khata balance.")
+            return
+        if not customer["phone"]:
+            QMessageBox.warning(self, "Phone Missing", "This customer does not have a phone number saved for WhatsApp reminders.")
+            return
+        message = (
+            f"Muhtaram {customer['name']}, Super Stationers ki taraf aap ka baqaya {balance:,.0f} PKR hai. "
+            "Baraye meherbani jald clear karein. Shukriya!"
+        )
+        if send_whatsapp_message(customer["phone"], message):
+            self.status_label.setText("WhatsApp reminder launched.")
+        else:
+            QMessageBox.warning(self, "WhatsApp Failed", "Could not launch the WhatsApp reminder for this customer.")
+
+    def broadcast_all_khata_reminders(self) -> None:
+        """Send reminder WhatsApp messages to all khata customers with positive balances."""
+        rows = self.connection.execute(
+            """
+            SELECT c.id, c.name, c.phone,
+                   COALESCE(SUM(l.debit - l.credit), 0) AS balance
+            FROM customers c
+            LEFT JOIN customer_ledger l ON l.customer_id = c.id
+            WHERE c.is_khata = 1
+            GROUP BY c.id
+            HAVING COALESCE(SUM(l.debit - l.credit), 0) > 0
+            ORDER BY c.name COLLATE NOCASE
+            """
+        ).fetchall()
+        customer_rows = [dict(row) for row in rows if row["phone"]]
+        if not customer_rows:
+            self.status_label.setText("No khata customers with outstanding balance.")
+            return
+
+        self.status_label.setText(f"Sending 1/{len(customer_rows)} reminders...")
+        thread = QThread(self)
+        worker = BroadcastReminderWorker(customer_rows)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.status_updated.connect(lambda text: self.status_label.setText(text))
+        worker.finished.connect(lambda total: self.status_label.setText(f"Done! Sent {total} reminders."))
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
 
     def load_customers(self) -> None:
         term = self.search_input.text().strip(); like = f"%{term}%"
@@ -252,6 +357,7 @@ class CustomerWindow(QWidget):
         self.previous_credit_button.setEnabled(True)
         self.receive_payment_button.setEnabled(True)
         self.export_pdf_button.setEnabled(True)
+        self.send_reminder_button.setEnabled(True)
         
         ledger_rows = self.connection.execute("SELECT * FROM customer_ledger WHERE customer_id=? ORDER BY transaction_date,id", (customer_id,)).fetchall()
         self.ledger_table.setRowCount(0); balance = 0.0

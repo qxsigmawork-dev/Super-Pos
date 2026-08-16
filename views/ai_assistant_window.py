@@ -13,7 +13,10 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QFont, QIcon
 from utils.db_path_resolver import get_resource_path
 
-import google.generativeai as genai
+try:
+    from google import genai
+except Exception:  # pragma: no cover - optional dependency on first import
+    genai = None
 
 # Configuration file to store the API key
 CONFIG_FILE = "config.json"
@@ -31,12 +34,24 @@ class GeminiWorker(QThread):
 
     def run(self):
         try:
-            genai.configure(api_key=self.api_key)
-            chat = self.model.start_chat(history=self.conversation_history)
-            # The last message in the history is the user's prompt
+            if genai is None:
+                raise RuntimeError("google-genai is not installed in this environment.")
+            client = genai.Client(api_key=self.api_key)
             prompt = self.conversation_history[-1]['parts'][0]
-            response = chat.send_message(prompt, stream=False)
-            self.response_received.emit(response.text)
+            last_error = None
+            for model_name in [
+                "gemini-1.5-flash",
+                "gemini-1.5-flash-latest",
+                "gemini-1.5-pro",
+                "gemini-1.5-flash-8b",
+            ]:
+                try:
+                    response = client.models.generate_content(model=model_name, contents=prompt)
+                    self.response_received.emit(getattr(response, "text", str(response)))
+                    return
+                except Exception as exc:
+                    last_error = exc
+            raise RuntimeError(str(last_error) if last_error else "No compatible Gemini model was available.")
         except Exception as e:
             self.error_occurred.emit(f"API Error: {e}")
 
@@ -158,8 +173,10 @@ class AIAssistantWindow(QDialog):
             return
 
         try:
-            genai.configure(api_key=self.api_key)
-            self.model = genai.GenerativeModel('gemini-pro')
+            if genai is None:
+                raise RuntimeError("google-genai is not installed in this environment.")
+            client = genai.Client(api_key=self.api_key)
+            self.model = client
             self.send_btn.setEnabled(True)
             self.generate_initial_context()
         except Exception as e:

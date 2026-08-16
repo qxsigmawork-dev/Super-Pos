@@ -9,10 +9,54 @@ from PySide6.QtWidgets import (
     QTextEdit, QSpinBox, QDoubleSpinBox, QFileDialog
 )
 from PySide6.QtPrintSupport import QPrinterInfo
-from PySide6.QtCore import Qt, Signal, QSettings
+from PySide6.QtCore import Qt, Signal, QSettings, QThread
 from PySide6.QtGui import QFont, QIcon
-from utils.db_path_resolver import get_resource_path
+from utils.db_path_resolver import get_resource_path, get_db_connection
 from utils.theme_manager import apply_theme, save_theme_preference
+from services.ai_base_service import attach_db_settings, get_gemini_model_candidates
+
+try:
+    from google import genai
+except Exception:  # pragma: no cover - dependency may be absent
+    genai = None
+
+
+class GeminiTestWorker(QThread):
+    """Background thread to validate the configured Gemini API key."""
+
+    finished = Signal(bool, str)
+
+    def __init__(self, raw_key: str):
+        super().__init__()
+        self.raw_key = raw_key
+
+    def run(self):
+        try:
+            if not self.raw_key:
+                self.finished.emit(False, "Pehle API Key paste karein")
+                return
+            if genai is None:
+                self.finished.emit(False, "Invalid Key / Offline ❌")
+                return
+            client = genai.Client(api_key=self.raw_key)
+            last_error = None
+            for model_name in get_gemini_model_candidates():
+                try:
+                    client.models.generate_content(model=model_name, contents='ping')
+                    if hasattr(client, "models"):
+                        try:
+                            connection = attach_db_settings(get_db_connection())
+                            connection.set_setting("gemini_active_model", model_name)
+                            connection.close()
+                        except Exception:
+                            pass
+                    self.finished.emit(True, f"Connected Successfully! ✅ Model: {model_name}")
+                    return
+                except Exception as exc:
+                    last_error = exc
+            self.finished.emit(False, f"Invalid Key / Offline ❌\n{last_error}")
+        except Exception as exc:
+            self.finished.emit(False, f"Invalid Key / Offline ❌\n{exc}")
 
 class SystemSettingsWindow(QWidget):
     """
@@ -46,6 +90,8 @@ class SystemSettingsWindow(QWidget):
         "backup_path": str(Path.home() / "SuperPOS_Backups"),
         "backup_frequency": "On Session Close",
         "theme": "Dark Theme",
+        "gemini_api_key": "",
+        "gemini_active_model": "gemini-1.5-flash",
     }
 
     def __init__(self, parent=None):
@@ -69,6 +115,7 @@ class SystemSettingsWindow(QWidget):
         self.tabs.addTab(self._create_printer_tab(), "Printing & Hardware")
         self.tabs.addTab(self._create_rules_tab(), "Sales, Tax & Stock Rules")
         self.tabs.addTab(self._create_backup_tab(), "Database & Backup")
+        self.tabs.addTab(self._create_ai_tab(), "AI Settings")
         self.tabs.addTab(self._create_appearance_tab(), "Appearance")
         
         # Action buttons
@@ -253,6 +300,85 @@ class SystemSettingsWindow(QWidget):
         
         return widget
 
+    def _create_ai_tab(self):
+        """Creates the AI settings tab."""
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(12, 12, 12, 12)
+
+        ai_group = QGroupBox("🤖 Google Gemini AI Settings")
+        ai_layout = QFormLayout(ai_group)
+
+        self.txt_gemini_key = QLineEdit()
+        self.txt_gemini_key.setEchoMode(QLineEdit.Password)
+        self.txt_gemini_key.setPlaceholderText("Enter Gemini API key")
+
+        key_row = QHBoxLayout()
+        key_row.addWidget(self.txt_gemini_key)
+        self.btn_toggle_key_vis = QPushButton("Show")
+        self.btn_toggle_key_vis.clicked.connect(self._toggle_gemini_key_visibility)
+        key_row.addWidget(self.btn_toggle_key_vis)
+
+        self.ai_status_label = QLabel("Not tested yet")
+        self.ai_status_label.setStyleSheet("color: #475569; font-weight: 600;")
+
+        self.btn_test_ai = QPushButton("Test Connection")
+        self.btn_test_ai.clicked.connect(self._test_gemini_connection)
+
+        self.gemini_help_label = QLabel("Get your free API key from aistudio.google.com")
+        self.gemini_help_label.setStyleSheet("color: #2563EB; font-size: 11px; font-weight: 600;")
+
+        ai_layout.addRow("Gemini API Key:", key_row)
+        ai_layout.addRow(self.gemini_help_label)
+        ai_layout.addRow("", self.btn_test_ai)
+        ai_layout.addRow("Status:", self.ai_status_label)
+
+        layout.addWidget(ai_group)
+        layout.addStretch()
+        return widget
+
+    def _toggle_gemini_key_visibility(self):
+        if self.txt_gemini_key.echoMode() == QLineEdit.Password:
+            self.txt_gemini_key.setEchoMode(QLineEdit.Normal)
+            self.btn_toggle_key_vis.setText("Hide")
+        else:
+            self.txt_gemini_key.setEchoMode(QLineEdit.Password)
+            self.btn_toggle_key_vis.setText("Show")
+
+    def _test_gemini_connection(self):
+        raw_key = self.txt_gemini_key.text().strip().strip('"').strip("'")
+
+        if not raw_key:
+            self.ai_status_label.setText("Pehle API Key paste karein")
+            self.ai_status_label.setStyleSheet("color: #B91C1C; font-weight: 700;")
+            QMessageBox.warning(self, "API Key Missing", "Pehle API Key paste karein.")
+            return
+
+        self.btn_test_ai.setEnabled(False)
+        self.ai_status_label.setText("Testing...")
+        self.ai_status_label.setStyleSheet("color: #2563EB; font-weight: 600;")
+
+        self.gemini_worker = GeminiTestWorker(raw_key)
+        self.gemini_worker.finished.connect(self._handle_ai_test_result)
+        self.gemini_worker.finished.connect(self.gemini_worker.deleteLater)
+        self.gemini_worker.start()
+
+    def _handle_ai_test_result(self, success: bool, message: str):
+        self.btn_test_ai.setEnabled(True)
+        self.ai_status_label.setText(message)
+        if success:
+            self.ai_status_label.setStyleSheet("color: #15803D; font-weight: 700;")
+            raw_key = self.txt_gemini_key.text().strip().strip('"').strip("'")
+            try:
+                connection = attach_db_settings(get_db_connection())
+                connection.set_setting("gemini_api_key", raw_key)
+                connection.close()
+                self.txt_gemini_key.setText(raw_key)
+            except Exception:
+                pass
+        else:
+            self.ai_status_label.setStyleSheet("color: #B91C1C; font-weight: 700;")
+
     def _apply_stylesheet(self):
         """Applies the Navy Blue theme stylesheet matching main application."""
         self.setFont(QFont('Segoe UI', 10))
@@ -365,7 +491,21 @@ class SystemSettingsWindow(QWidget):
             "backup_path": self.backup_path_input.text(),
             "backup_frequency": self.backup_frequency_combo.currentText(),
             "theme": self.theme_combo.currentText(),
+            "gemini_api_key": self.txt_gemini_key.text().strip() if hasattr(self, "txt_gemini_key") else "",
+            "gemini_active_model": self._active_model_name() if hasattr(self, "_active_model_name") else "gemini-1.5-flash",
         }
+
+    def _active_model_name(self):
+        try:
+            from utils.db_path_resolver import get_db_connection
+            from services.ai_base_service import attach_db_settings
+            conn = get_db_connection()
+            conn = attach_db_settings(conn)
+            value = str(conn.get_setting("gemini_active_model", "gemini-1.5-flash")).strip()
+            conn.close()
+            return value or "gemini-1.5-flash"
+        except Exception:
+            return "gemini-1.5-flash"
 
     def _populate_ui_from_settings(self, settings):
         """Populates the UI fields from a settings dictionary."""
@@ -392,31 +532,57 @@ class SystemSettingsWindow(QWidget):
         self.backup_frequency_combo.setCurrentText(settings["backup_frequency"])
         self.theme_combo.setCurrentText(settings.get("theme", "Dark Theme"))
 
+        if hasattr(self, "txt_gemini_key"):
+            self.txt_gemini_key.setText(settings.get("gemini_api_key", ""))
+
     def _load_settings(self):
-        """Loads settings from config.json or uses defaults."""
+        """Loads settings from config.json, then overlays the Gemini key from SQLite."""
         try:
             if self.CONFIG_FILE.exists():
                 with open(self.CONFIG_FILE, 'r', encoding='utf-8') as f:
                     settings = json.load(f)
-                    # Ensure all keys from default are present
                     for key, value in self.DEFAULT_SETTINGS.items():
                         settings.setdefault(key, value)
             else:
-                settings = self.DEFAULT_SETTINGS
-                # Create the backup directory if it doesn't exist
+                settings = self.DEFAULT_SETTINGS.copy()
                 Path(settings["backup_path"]).mkdir(parents=True, exist_ok=True)
-            
+
+            try:
+                from utils.db_path_resolver import get_db_connection
+                from services.ai_base_service import attach_db_settings
+                conn = get_db_connection()
+                conn = attach_db_settings(conn)
+                settings["gemini_api_key"] = conn.get_setting("gemini_api_key", settings.get("gemini_api_key", ""))
+                settings["gemini_active_model"] = conn.get_setting("gemini_active_model", settings.get("gemini_active_model", "gemini-1.5-flash"))
+                conn.close()
+            except Exception:
+                pass
+
             self._populate_ui_from_settings(settings)
         except (json.JSONDecodeError, IOError) as e:
             QMessageBox.warning(self, "Load Error", f"Could not load settings file: {e}. Loading default settings.")
             self._populate_ui_from_settings(self.DEFAULT_SETTINGS)
 
     def _save_settings(self):
-        """Saves the current settings to config.json."""
+        """Saves the current settings to config.json and the SQLite settings table."""
         current_settings = self._gather_current_settings()
         try:
             with open(self.CONFIG_FILE, 'w', encoding='utf-8') as f:
                 json.dump(current_settings, f, indent=4)
+
+            try:
+                from utils.db_path_resolver import get_db_connection
+                conn = get_db_connection()
+                from services.ai_base_service import attach_db_settings
+                conn = attach_db_settings(conn)
+                if "gemini_api_key" in current_settings:
+                    conn.set_setting("gemini_api_key", current_settings["gemini_api_key"])
+                if "gemini_active_model" in current_settings:
+                    conn.set_setting("gemini_active_model", current_settings["gemini_active_model"])
+                conn.close()
+            except Exception:
+                pass
+
             QMessageBox.information(self, "Success", "All settings have been saved successfully.")
             self.settings_saved.emit()
         except IOError as e:

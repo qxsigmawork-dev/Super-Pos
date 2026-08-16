@@ -16,6 +16,8 @@ import os
 import re
 import sqlite3
 import sys
+import urllib.parse
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -25,7 +27,7 @@ from views.thermal_printer import print_thermal_receipt
 from utils.db_path_resolver import get_resource_path
 
 try:
-    from PySide6.QtCore import Qt, QEvent, QTimer
+    from PySide6.QtCore import QObject, Signal, Slot, Qt, QEvent, QTimer, QThread
     from PySide6.QtGui import QPageSize, QTextDocument
     from PySide6.QtPrintSupport import QPrintDialog, QPrinter
     from PySide6.QtWidgets import (
@@ -37,7 +39,7 @@ try:
     )
     from PySide6.QtGui import QAction, QKeySequence
 except ImportError:
-    from PyQt6.QtCore import Qt, QEvent, QTimer
+    from PyQt6.QtCore import QObject, Signal, Slot, Qt, QEvent, QTimer, QThread
     from PyQt6.QtGui import QPageSize, QTextDocument
     from PyQt6.QtPrintSupport import QPrintDialog, QPrinter
     from PyQt6.QtWidgets import (
@@ -53,10 +55,54 @@ from utils.auto_select_inputs import enable_auto_select, install_numeric_input_a
 from utils.hardware_manager import HardwareManager
 from utils.payment_breakdown import resolve_payment_breakdown
 from utils.printer import SuperPOSPrinter
+from sound_service import play_sale_complete_sound
 
 
 WALK_IN_ID = 0
 HEADERS = ("Barcode", "Item Name", "Unit Price", "Quantity", "Discount %", "Total")
+
+
+def _format_whatsapp_phone_number(phone: Any) -> str | None:
+    """Normalize a local phone number to the WhatsApp format used by wa.me."""
+    if phone is None:
+        return None
+    digits = "".join(ch for ch in str(phone) if ch.isdigit())
+    if not digits:
+        return None
+    if len(digits) == 10 and digits.startswith("3"):
+        return f"92{digits}"
+    if len(digits) == 11 and digits.startswith("03"):
+        return f"92{digits[1:]}"
+    if len(digits) == 12 and digits.startswith("923"):
+        return digits
+    return None
+
+
+class AutoWhatsAppWorker(QObject):
+    """Silent background send for credit-sale khata reminders."""
+    finished = Signal()
+
+    def __init__(self, customer_name: str, phone: Any, bill_amount: float, total_balance: float):
+        super().__init__()
+        self.customer_name = customer_name or "Customer"
+        self.phone = phone
+        self.bill_amount = float(bill_amount or 0.0)
+        self.total_balance = float(total_balance or 0.0)
+
+    @Slot()
+    def send(self):
+        try:
+            formatted_phone = _format_whatsapp_phone_number(self.phone)
+            if not formatted_phone:
+                return
+            message = (
+                f"Muhtaram {self.customer_name}, Super Stationers se aap ki aaj ki khareedari: "
+                f"Rs. {self.bill_amount:,.0f}. Kul Naya Baqaya: Rs. {self.total_balance:,.0f}. Shukriya!"
+            )
+            url = f"https://web.whatsapp.com/send?phone={formatted_phone}&text={urllib.parse.quote(message)}"
+            webbrowser.open(url, new=2, autoraise=False)
+        finally:
+            self.finished.emit()
 
 
 class WholesaleDiscountDelegate(QStyledItemDelegate):
@@ -183,6 +229,13 @@ class SalesWindow(QWidget):
         """Create a keyboard shortcut action."""
         action = QAction(self)
         action.setShortcut(QKeySequence(key))
+        action.triggered.connect(slot)
+        return action
+
+    def _create_shortcut_sequence(self, sequence: str, slot) -> QAction:
+        """Create a complex key-sequence shortcut action."""
+        action = QAction(self)
+        action.setShortcut(QKeySequence(sequence))
         action.triggered.connect(slot)
         return action
 
@@ -491,8 +544,13 @@ class SalesWindow(QWidget):
         if completer is not None:
             completer.setFilterMode(Qt.MatchFlag.MatchContains)
             completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.lbl_khata_warning = QLabel("")
+        self.lbl_khata_warning.setVisible(False)
+        self.lbl_khata_warning.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.khata_customer_combo.currentIndexChanged.connect(self._refresh_khata_warning)
+        self.customer_type_combo.currentIndexChanged.connect(self._refresh_khata_warning)
         customer_layout = QVBoxLayout(); customer_layout.setContentsMargins(0, 0, 0, 0); customer_layout.setSpacing(4)
-        customer_layout.addWidget(self.customer_type_combo); customer_layout.addWidget(self.walk_in_name_input); customer_layout.addWidget(self.khata_customer_combo)
+        customer_layout.addWidget(self.customer_type_combo); customer_layout.addWidget(self.walk_in_name_input); customer_layout.addWidget(self.khata_customer_combo); customer_layout.addWidget(self.lbl_khata_warning)
         grid.addWidget(QLabel("FAST BARCODE"), 0, 0); grid.addWidget(self.barcode_input, 1, 0)
         grid.addWidget(QLabel("SMART LIVE SEARCH"), 0, 1); grid.addWidget(self.search_input, 1, 1); grid.addWidget(self.search_results, 1, 2)
         modes = QHBoxLayout(); modes.addWidget(self.retail_radio); modes.addWidget(self.wholesale_radio); modes.addStretch()
@@ -535,7 +593,10 @@ class SalesWindow(QWidget):
         # Register keyboard shortcuts
         self.addAction(self._create_shortcut(Qt.Key.Key_F6, self.hold_bill))
         self.addAction(self._create_shortcut(Qt.Key.Key_F7, self.show_held_bills_dialog))
-        
+        self.addAction(self._create_shortcut_sequence("Ctrl+Return", lambda: self.checkout("thermal")))
+        self.addAction(self._create_shortcut_sequence("Ctrl+Enter", lambda: self.checkout("thermal")))
+        self.addAction(self._create_shortcut_sequence("F5", lambda: self.checkout("thermal")))
+
         self.activateWindow()
         self.barcode_input.setFocus()
         
@@ -1038,7 +1099,50 @@ class SalesWindow(QWidget):
         if not is_khata:
             self.paid_amount_input.setValue(0.0)
             self.remaining_balance_label.setText("Remaining: Rs 0.00")
+        self._refresh_khata_warning()
         self.barcode_input.setFocus()
+
+    def _refresh_khata_warning(self) -> None:
+        if not self.customer_type_combo.currentData():
+            self.lbl_khata_warning.setVisible(False)
+            self.lbl_khata_warning.setText("")
+            return
+
+        customer_id = self.khata_customer_combo.currentData()
+        if customer_id is None:
+            self.lbl_khata_warning.setVisible(False)
+            self.lbl_khata_warning.setText("")
+            return
+
+        row = self.connection.execute(
+            "SELECT COALESCE(current_balance, 0) AS current_balance FROM customers WHERE id = ?",
+            (customer_id,),
+        ).fetchone()
+        balance = float(row["current_balance"]) if row and row["current_balance"] is not None else 0.0
+        if balance > 0:
+            self.lbl_khata_warning.setText(f"⚠️ Baqaya: Rs. {balance:,.0f}")
+            self.lbl_khata_warning.setStyleSheet(
+                "color: #EF4444; font-weight: bold; background: #FEE2E2; padding: 4px 8px; border-radius: 4px;"
+            )
+            self.lbl_khata_warning.setVisible(True)
+        else:
+            self.lbl_khata_warning.setVisible(False)
+            self.lbl_khata_warning.setText("")
+
+    def _dispatch_auto_whatsapp(self, customer_name: str, customer_phone: Any, bill_amount: float, total_balance: float) -> None:
+        """Launch a silent WhatsApp reminder in a worker thread without blocking the sales flow."""
+        formatted_phone = _format_whatsapp_phone_number(customer_phone)
+        if not formatted_phone:
+            return
+
+        thread = QThread(self)
+        worker = AutoWhatsAppWorker(customer_name, formatted_phone, bill_amount, total_balance)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.send)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
 
     def _cart_data(self) -> list[dict[str, Any]]:
         cart_items = []
@@ -1205,6 +1309,16 @@ class SalesWindow(QWidget):
         if not khata and print_format == "thermal":
             self._call_hw_manager("open_cash_drawer")
 
+        if khata and (paid_amount < net or credit_amount > 0):
+            customer_row = self.connection.execute(
+                "SELECT name, phone, current_balance FROM customers WHERE id = ?",
+                (customer_id,),
+            ).fetchone()
+            customer_name_clean = customer_row["name"] if customer_row else customer_name
+            customer_phone = customer_row["phone"] if customer_row else None
+            total_balance = float(customer_row["current_balance"]) if customer_row and customer_row["current_balance"] is not None else 0.0
+            self._dispatch_auto_whatsapp(customer_name_clean, customer_phone, net, total_balance)
+
         paid_amount = float(self.paid_amount_input.value()) if khata else net
         balance_due = max(0.0, net - paid_amount) if khata else 0.0
         self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format, timestamp, paid_amount, balance_due, credit_amount=credit_amount)
@@ -1303,6 +1417,8 @@ class SalesWindow(QWidget):
                 success, message = print_thermal_receipt(sale_data)
                 if not success:
                     QMessageBox.critical(self, "Print Error", message)
+                else:
+                    play_sale_complete_sound()
             except Exception as e:
                 QMessageBox.critical(self, "Print Error", f"Failed to print thermal receipt: {str(e)}")
 
@@ -1334,6 +1450,8 @@ class SalesWindow(QWidget):
             success, msg = print_a5_invoice(sale_data)
             if not success:
                 QMessageBox.critical(self, "Print Error", msg)
+            else:
+                play_sale_complete_sound()
 
     def _call_hw_manager(self, method_name: str, *args: Any, **kwargs: Any) -> bool:
         """Safely invoke a hardware-manager method without crashing the checkout flow."""

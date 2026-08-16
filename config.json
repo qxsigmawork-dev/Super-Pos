@@ -20,5 +20,6 @@
     "low_stock_limit": 5,
     "backup_path": "C:\\Users\\HamidZafar\\SuperPOS_Backups",
     "backup_frequency": "On Session Close",
-    "theme": "Light Theme"
+    "theme": "Light Theme",
+    "gemini_api_key": "AQ.Ab8RN6LoYxqrS8tCpe72ZvTXrfoMolrPI0b_CzOiGrBE3edoxg"
 }
