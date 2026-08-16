@@ -128,3 +128,31 @@ def test_generate_thermal_receipt_matches_classical_80mm_spec() -> None:
     assert "sub-total" not in receipt_html.lower()
     assert "discount" not in receipt_html.lower()
     assert "vat" not in receipt_html.lower()
+
+
+def test_generate_thermal_receipt_uses_centered_76mm_layout() -> None:
+    receipt_html = generate_thermal_receipt_html({
+        "invoice_no": "INV-002",
+        "customer": "Walk-in",
+        "date": "01-AUG-2026 09:00 AM",
+        "shop_info": {
+            "business_name": "SUPER STATIONERS",
+            "branch_location": "LALAMUSA",
+            "shop_address": "MAIN BAZAR",
+            "contact": "0300-1234567",
+            "receipt_footer_notes": "THANK YOU",
+        },
+        "items": [{"name": "Notebook", "qty": 1, "price": 150.0, "total": 150.0}],
+        "gross": 150.0,
+        "discount": 0.0,
+        "net": 150.0,
+        "paid_amount": 150.0,
+        "cash_paid": 150.0,
+        "change_due": 0.0,
+        "credit_amount": 0.0,
+    })
+
+    assert "76mm" in receipt_html.lower()
+    assert "width: 76mm" in receipt_html.lower()
+    assert "margin: 0 auto" in receipt_html.lower()
+    assert "padding: 0 1mm" in receipt_html.lower() or "padding: 0 2mm" in receipt_html.lower()

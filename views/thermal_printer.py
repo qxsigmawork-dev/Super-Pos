@@ -245,14 +245,18 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
 <head>
     <meta charset="utf-8">
     <style>
+        *{{
+            border: 1px solid #ccc;
+        }}
         @page {{
-            size: 80mm auto;
+            size: 79mm auto;
             margin: 0;
         }}
         html, body {{
             margin: 0;
             padding: 0;
             width: 100%;
+            max-width: 100vw;
             box-sizing: border-box;
             background: #fff;
             color: #000000;
@@ -261,14 +265,17 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
             letter-spacing: 0.02em;
         }}
         body {{
-            line-height: 1.3;
-            font-size: 9pt;
+            margin: 0 auto;
+            padding: 0 1mm;
+            line-height: 1.2;
+            font-size: 0.8rem;
         }}
         table {{
             width: 100%;
+            max-width: 100vw;
             border-collapse: collapse;
             table-layout: fixed;
-            border: 1.5px solid #000;
+            border: 1px solid #000;
         }}
         th, td {{
             font-family: 'Courier New', monospace;
@@ -276,62 +283,64 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
             color: #000000;
             padding: 1px 0;
             vertical-align: top;
+            font-size: 0.7rem;
         }}
         .header-block {{
             text-align: center;
+            width: 100%;
             margin: 0 0 2px 0;
         }}
         .shop-name {{
-            font-size: 16pt;
+            font-size: 12pt;
             font-weight: 900;
             text-transform: uppercase;
-            letter-spacing: 0.06em;
+            letter-spacing: 0.04em;
         }}
         .meta-line {{
-            font-size: 10pt;
+            font-size: 8.5pt;
             font-weight: 900;
         }}
         .items-box {{
-            border: 1.5px solid #000;
+            border: 1.2px solid #000;
             border-collapse: collapse;
             width: 100%;
             table-layout: fixed;
-            margin-top: 4px;
+            margin-top: 3px;
         }}
         .items-box th {{
             background: #000;
             color: #fff;
-            font-size: 10pt;
+            font-size: 0.7rem;
             font-family: 'Courier New', monospace;
             font-weight: 900;
             text-transform: uppercase;
             border-right: 1px solid #000;
-            border-bottom: 2px solid #000;
-            padding: 3px 2px;
+            border-bottom: 1.2px solid #000;
+            padding: 2px 1px;
             text-align: center;
             white-space: nowrap;
         }}
         .items-box td {{
-            font-size: 10pt;
+            font-size: 0.7rem;
             font-family: 'Courier New', monospace;
             font-weight: 900;
             border-right: 1px solid #000;
             border-bottom: 1px solid #000;
-            padding: 3px 2px;
+            padding: 2px 1px;
             white-space: nowrap;
         }}
         .label {{
-            font-size: 10pt;
+            font-size: 0.7rem;
             font-weight: 900;
         }}
         .value {{
-            font-size: 10pt;
+            font-size: 0.7rem;
             text-align: right;
             font-weight: 900;
         }}
         .totals {{
             width: 100%;
-            font-size: 14pt;
+            font-size: 0.7rem;
             margin-top: 3px;
             font-weight: 900;
         }}
@@ -346,7 +355,7 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
         .grand {{
             border-top: 2px solid #000;
             border-bottom: 2px solid #000;
-            font-size: 14pt;
+            font-size: 0.7rem;
             text-transform: uppercase;
             padding-top: 2px;
             padding-bottom: 2px;
@@ -354,8 +363,8 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
         }}
         .footer-message {{
             text-align: center;
-            margin-top: 4px;
-            font-size: 10pt;
+            margin-top: 3px;
+            font-size: 0.7rem;
             text-transform: uppercase;
             font-weight: 900;
         }}
