@@ -1,0 +1,692 @@
+import sqlite3
+import os
+import shutil
+import json
+import traceback
+import logging
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QIcon, QColor, QFont, QFontDatabase, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QFrame, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
+    QLabel, QMainWindow, QMessageBox, QPushButton, QStackedLayout, QVBoxLayout, QWidget
+)
+
+from utils.db_path_resolver import get_resource_path
+from views.sales_window import SalesWindow
+from views.inventory_window import InventoryWindow
+from views.customer_window import CustomerWindow
+from views.expense_window import ExpenseWindow
+from views.reports_window import ReportsWindow
+from views.barcode_generator_dialog import BarcodeGeneratorDialog
+from views.user_management_window import UserManagementWindow
+from views.system_settings_window import SystemSettingsWindow
+from views.db_config_window import DbConfigWindow
+from views.backup_window import BackupWindow
+from views.database_hub_widget import DatabaseHubWidget
+from views.ai_assistant_widget import AIAssistantWidget
+from views.supplier_window import SupplierWindow
+from views.messaging_window import MessagingWindow
+from views.cashflow_window import CashflowWindow
+from views.ledger_dialog import LedgerDialog
+from views.dahua_camera_widget import DahuaCameraWidget
+
+# Define Asset Path
+DB_PATH = get_resource_path("super_pos.db")
+LOG = logging.getLogger(__name__)
+
+# --- Main Dashboard View (Consolidated for direct control) ---
+
+from views.returns_history_window import ReturnsHistoryWindow
+
+
+# --- Main Dashboard View (Consolidated for direct control) ---
+
+class MainDashboardView(QWidget):
+    """A self-contained dashboard with an integrated, live statistics panel."""
+    logout_requested = Signal()
+    fullscreen_requested = Signal()
+    
+    def __init__(self, user_info: dict):
+        super().__init__()
+        self.setObjectName("LaunchDashboard")
+        self.user_info = user_info or {"display_name": "Not signed in", "role": "Unknown"}
+
+        # --- Window & Font Setup ---
+        self.setWindowTitle("Super Stationers & Sports - Main Dashboard")
+        QFontDatabase.addApplicationFont(str(get_resource_path("assets/fonts/Oswald-Regular.ttf")))
+        
+        # --- Main Layout & Styling ---
+        self.setStyleSheet("""
+            QWidget#LaunchDashboard { background:#F8FAFC; }
+            QFrame#TopBar { border-bottom:1px solid #00D2FF; background:#FFFFFF; }
+            QLabel#Brand { border:none; background:transparent; color:#0F172A; font-family:'Oswald'; font-size:26pt; font-weight:bold; letter-spacing:2px; }
+            QLabel#Place { color:#06B6D4; font-family:'Oswald'; font-size:18px; letter-spacing:4px; border:1px solid #00D2FF; border-radius:8px; padding:6px 14px; background:#ECFEFF; }
+            QLabel#LogoMark { border:none; background:transparent; color:transparent; }
+            QFrame#ModuleCard { background:#FFFFFF; border:2px solid #00D2FF; border-radius:14px; }
+            QFrame#ModuleCard:hover { background:#ECFEFF; border:2px solid #06B6D4; }
+            QLabel#ModuleIcon { color:#00D2FF; border:none; background:transparent; padding:0; }
+            QLabel#ModuleText { color:#0F172A; font-family:'Segoe UI','Roboto',Arial; font-size:11pt; font-weight:800; padding:0; border:none; background:transparent; }
+            QPushButton#LaunchTile { background:transparent; border:0; color:transparent; padding:0; }
+            QPushButton#LaunchTile:hover { background:#E0EDFF; }
+            QPushButton#LaunchTile[isCloseButton="true"] { color:#1E3A8A; }
+            QPushButton#LogoutButton, QPushButton#RefreshButton { background:#2563EB; color:#FFFFFF; border:1px solid #2563EB; border-radius:10px; padding:10px 18px; font-weight:800; }
+            QPushButton#LogoutButton:hover, QPushButton#RefreshButton:hover { background:#1D4ED8; }
+            QFrame#FooterBar { background:#FFFFFF; border-top:1px solid #E2E8F0; }
+            QLabel#FooterText { color:#475569; font-size:12px; font-weight:700; }
+        """)
+
+        # --- Top Header ---
+        root = QVBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0)
+        top = QFrame(); top.setObjectName("TopBar"); top.setFixedHeight(155)
+        top_layout = QVBoxLayout(top); top_layout.setSpacing(0)
+        brand = QLabel("SUPER STATIONERS & SPORTS"); brand.setObjectName("Brand"); brand.setAlignment(Qt.AlignCenter)
+        place = QLabel("LALAMUSA"); place.setObjectName("Place"); place.setAlignment(Qt.AlignCenter)
+        header_row = QHBoxLayout(); header_row.setContentsMargins(18, 0, 24, 0); header_row.setSpacing(16); header_row.setAlignment(Qt.AlignVCenter)
+        brand_stack = QVBoxLayout(); brand_stack.setSpacing(0); brand_stack.setContentsMargins(0, 0, 0, 0); brand_stack.setAlignment(Qt.AlignCenter); brand_stack.addWidget(brand, 0, Qt.AlignCenter); brand_stack.addWidget(place, 0, Qt.AlignCenter)
+        header_row.addStretch(1)
+        header_row.addLayout(brand_stack, 1)
+        header_row.addStretch(1)
+        controls = QVBoxLayout(); controls.setSpacing(7)
+        self.logout_button = QPushButton("LOGOUT")
+        self.logout_button.setObjectName("LogoutButton")
+        self.logout_button.setFixedHeight(42)
+        self.logout_button.clicked.connect(self._handle_logout)
+        self.refresh_button = QPushButton("REFRESH")
+        self.refresh_button.setObjectName("RefreshButton")
+        self.refresh_button.clicked.connect(self.refresh_statistics_board)
+        self.fullscreen_button = QPushButton("Full Screen")
+        self.fullscreen_button.setObjectName("RefreshButton")
+        self.fullscreen_button.setFixedHeight(42)
+        self.fullscreen_button.clicked.connect(lambda: self.fullscreen_requested.emit())
+        controls.addWidget(self.logout_button)
+        controls.addWidget(self.refresh_button)
+        controls.addWidget(self.fullscreen_button)
+        header_row.addLayout(controls)
+        top_layout.addStretch(1)
+        top_layout.addLayout(header_row)
+        top_layout.addStretch(1)
+        root.addWidget(top)
+        
+        body = QHBoxLayout(); body.setContentsMargins(36,30,36,24); body.setSpacing(32)
+        
+        # --- Module Launchpad ---
+        host = QWidget(); grid = QGridLayout(host); grid.setHorizontalSpacing(22); grid.setVerticalSpacing(21)
+        modules = [
+            ("SALES COUNTER", "sales.png"),
+            ("STOCK MANAGER", "stock.png"),
+            ("RETURNS & HISTORY", "backup.png"),
+            ("LEDGER", "customer.png"),
+            ("BARCODE GEN", "barcode.png"),
+            ("EXPENSE TRACKER", "expense.png"),
+            ("CASH FLOW", "cash.png"),
+            ("PERFORMANCE REPORTS", "reports.png"),
+            ("MESSAGING", "messaging.png"),
+            ("AI ASSISTANT", "ai.png"),
+            ("SYSTEM SETTINGS", "settings.png"),
+            ("CCTV CAMERAS", "cctv.png"),
+            ("USER MANAGEMENT", "user.png"),
+            ("DATABASE", "database.png"),
+            ("CLOSE SESSION", "close.png")
+        ]
+        self.module_buttons = {}
+        self.active_windows = {}
+
+        for number, (label, image) in enumerate(modules):
+            tile = QPushButton("")
+            tile.setObjectName("LaunchTile")
+            tile.setMinimumSize(132,132)
+            tile.setCursor(Qt.CursorShape.PointingHandCursor)
+            card = QFrame(); card.setObjectName("ModuleCard"); card.setMinimumSize(132, 132)
+            stack = QStackedLayout(card); stack.setStackingMode(QStackedLayout.StackingMode.StackAll); stack.setContentsMargins(0, 0, 0, 0)
+            visual = QWidget(); visual.setStyleSheet("background:transparent; border:none;"); visual.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True); visual_layout = QVBoxLayout(visual); visual_layout.setContentsMargins(8, 8, 8, 8); visual_layout.setSpacing(10); visual_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            icon = QLabel(); icon.setObjectName("ModuleIcon"); icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True); icon.setAlignment(Qt.AlignmentFlag.AlignCenter); icon.setFixedSize(72, 72)
+            icon.setPixmap(QIcon(str(get_resource_path(f"assets/{image}"))).pixmap(QSize(72, 72)))
+            module_text = QLabel(label); module_text.setObjectName("ModuleText"); module_text.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True); module_text.setAlignment(Qt.AlignmentFlag.AlignCenter); module_text.setWordWrap(True)
+            visual_layout.addWidget(icon, 0, Qt.AlignmentFlag.AlignCenter); visual_layout.addWidget(module_text, 0, Qt.AlignmentFlag.AlignCenter)
+            stack.addWidget(visual); stack.addWidget(tile)
+            card_glow = QGraphicsDropShadowEffect(card); card_glow.setBlurRadius(18); card_glow.setOffset(0, 0); card_glow.setColor(QColor(0, 210, 255, 160)); card.setGraphicsEffect(card_glow)
+            grid.addWidget(card, number // 5, number % 5)
+            self.module_buttons[label] = tile
+            if label == "CLOSE SESSION":
+                tile.setProperty("isCloseButton", True)
+                tile.clicked.connect(self._handle_close_session_shutdown)
+            else:
+                # Use named slots instead of a shared lambda.  This makes each
+                # navigation action independently reconnectable and avoids a
+                # stale captured window reference after a module is closed.
+                handler = self._module_handlers().get(label)
+                if handler is not None:
+                    tile.clicked.connect(handler)
+
+        body.addWidget(host, 4)
+        
+        # --- Live Statistics Panel ---
+        self._setup_statistics_panel()
+        self.stats_panel.setFixedWidth(320)
+        body.addWidget(self.stats_panel, 0)
+
+        root.addLayout(body, 1)
+        
+        # --- Footer status bar ---
+        footer = QFrame(); footer.setObjectName("FooterBar"); footer.setFixedHeight(48)
+        footer_layout = QHBoxLayout(footer); footer_layout.setContentsMargins(26, 0, 26, 0)
+        self.login_status = QLabel(); self.login_status.setObjectName("FooterText")
+        footer_brand = QLabel("PREMIUM POS SERVICES - LALAMUSA"); footer_brand.setObjectName("FooterText")
+        footer_layout.addWidget(self.login_status); footer_layout.addStretch(); footer_layout.addWidget(footer_brand)
+        root.addWidget(footer)
+        self.apply_role()
+        
+        # --- Real-Time Update Engine ---
+        self.stats_timer = QTimer(self)
+        self.stats_timer.setInterval(5000)
+        self.stats_timer.timeout.connect(self.refresh_statistics_board)
+        self.stats_timer.start()
+        self.refresh_statistics_board()
+
+    def _setup_statistics_panel(self):
+        """Creates the statistics panel with the requested visual hierarchy."""
+        self.stats_panel = QFrame()
+        self.stats_panel.setObjectName("StatisticsPanel")
+        self.stats_panel.setStyleSheet("""
+            QFrame#StatisticsPanel {
+                background-color: #EFF6FF;
+                border: 1px solid #2563EB;
+                border-radius: 12px;
+                padding: 18px;
+            }
+            QLabel#StatHeader {
+                color: #1E3A8A;
+                font-family: 'Segoe UI', Arial, sans-serif;
+                font-size: 16pt;
+                font-weight: 700;
+                letter-spacing: 1px;
+                padding: 0 0 6px 0;
+                background: transparent;
+                border: none;
+            }
+            QFrame#StatSeparator {
+                background-color: #2563EB;
+                min-height: 1px;
+                max-height: 1px;
+                margin: 0 0 8px 0;
+            }
+            QLabel#StatSubtitle {
+                color: #475569;
+                font-family: 'Segoe UI', Arial, sans-serif;
+                font-size: 12px;
+                padding: 0 0 14px 0;
+                background: transparent;
+                border: none;
+            }
+            QLabel.StatMetric {
+                color: #0F172A;
+                font-family: 'Segoe UI', Arial, sans-serif;
+                font-size: 14px;
+                font-weight: 600;
+                padding: 0;
+                margin: 0;
+                background: transparent;
+                border: none;
+            }
+            QLabel.StatMetricMuted {
+                color: #475569;
+                font-family: 'Segoe UI', Arial, sans-serif;
+                font-size: 13px;
+                font-weight: 500;
+                padding: 0;
+                margin: 0;
+                background: transparent;
+                border: none;
+            }
+            QLabel.StatMetricAccent {
+                color: #2563EB;
+                font-family: 'Segoe UI', Arial, sans-serif;
+                font-size: 14px;
+                font-weight: 700;
+                padding: 0;
+                margin: 0;
+                background: transparent;
+                border: none;
+            }
+            QLabel.StatMetricSuccess {
+                color: #0F172A;
+                font-family: 'Segoe UI', Arial, sans-serif;
+                font-size: 14px;
+                font-weight: 700;
+                padding: 0;
+                margin: 0;
+                background: transparent;
+                border: none;
+            }
+        """)
+
+        panel_layout = QVBoxLayout(self.stats_panel)
+        panel_layout.setContentsMargins(18, 18, 18, 18)
+        panel_layout.setSpacing(8)
+        stats_glow = QGraphicsDropShadowEffect(self.stats_panel)
+        stats_glow.setBlurRadius(18); stats_glow.setOffset(0, 0); stats_glow.setColor(QColor(0, 229, 255, 200))
+        self.stats_panel.setGraphicsEffect(stats_glow)
+
+        header_label = QLabel("STATISTICS")
+        header_label.setObjectName("StatHeader")
+        separator = QFrame()
+        separator.setObjectName("StatSeparator")
+        separator.setFrameShape(QFrame.Shape.HLine)
+        subtitle_label = QLabel("Statistics")
+        subtitle_label.setObjectName("StatSubtitle")
+
+        metrics_container = QWidget()
+        metrics_layout = QVBoxLayout(metrics_container)
+        metrics_layout.setContentsMargins(0, 6, 0, 0)
+        metrics_layout.setSpacing(13)
+
+        self.cash_label = QLabel("Cash In Hand: 0")
+        self.cash_label.setObjectName("StatMetric")
+        self.cash_label.setWordWrap(True)
+
+        self.sales_label = QLabel("Today's Sales: 0")
+        self.sales_label.setObjectName("StatMetric")
+        self.sales_label.setWordWrap(True)
+        self.sales_breakdown_label = QLabel("(Cash: 0 | Khata: 0)")
+        self.sales_breakdown_label.setObjectName("StatMetricMuted")
+        self.sales_breakdown_label.setWordWrap(True)
+
+        self.stock_label = QLabel("Active Negative Stock Alert:")
+        self.stock_label.setObjectName("StatMetric")
+        self.stock_label.setWordWrap(True)
+        self.stock_value_label = QLabel("0 Items")
+        self.stock_value_label.setObjectName("StatMetricAccent")
+        self.stock_value_label.setWordWrap(True)
+
+        self.sync_label = QLabel("Cloud Sync Status: <span style='color:#00f5d4;'>Active</span>")
+        self.sync_label.setObjectName("StatMetric")
+        self.sync_label.setWordWrap(True)
+
+        metrics_layout.addWidget(self.cash_label)
+        metrics_layout.addWidget(self.sales_label)
+        metrics_layout.addWidget(self.sales_breakdown_label)
+        stock_row = QWidget(); stock_row.setStyleSheet("background:transparent; border:none;")
+        stock_layout = QHBoxLayout(stock_row); stock_layout.setContentsMargins(0, 0, 0, 0); stock_layout.setSpacing(5)
+        stock_layout.addWidget(self.stock_label); stock_layout.addWidget(self.stock_value_label); stock_layout.addStretch()
+        metrics_layout.addWidget(stock_row)
+        metrics_layout.addWidget(self.sync_label)
+
+        panel_layout.addWidget(header_label)
+        panel_layout.addWidget(separator)
+        panel_layout.addWidget(subtitle_label)
+        panel_layout.addWidget(metrics_container)
+        panel_layout.addStretch()
+        watermark = QLabel("ITALO Digital")
+        watermark.setAlignment(Qt.AlignmentFlag.AlignRight)
+        watermark.setStyleSheet("color:#1E3A8A; font-family:'Segoe Script','Brush Script MT',cursive; font-size:20px; font-style:italic; font-weight:800; padding-top:12px; background:transparent; border:none;")
+        panel_layout.addWidget(watermark)
+
+    def _table_exists(self, cursor, table_name: str) -> bool:
+        try:
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
+            return cursor.fetchone() is not None
+        except sqlite3.Error:
+            return False
+
+    def _table_columns(self, cursor, table_name: str):
+        try:
+            cursor.execute(f"PRAGMA table_info({table_name})")
+            return [row[1] for row in cursor.fetchall()]
+        except sqlite3.Error:
+            return []
+
+    def _safe_sum(self, cursor, table_name: str, column_name: str, date_column: str | None = None, extra_where: str = "") -> float:
+        if not self._table_exists(cursor, table_name):
+            return 0.0
+
+        columns = self._table_columns(cursor, table_name)
+        if column_name not in columns:
+            return 0.0
+
+        if date_column and date_column not in columns:
+            date_column = None
+
+        try:
+            if date_column:
+                cursor.execute(
+                    f"SELECT COALESCE(SUM({column_name}), 0) FROM {table_name} WHERE DATE({date_column}) = DATE('now', 'localtime') {extra_where}".strip(),
+                )
+            else:
+                cursor.execute(f"SELECT COALESCE(SUM({column_name}), 0) FROM {table_name} {extra_where}".strip())
+            value = cursor.fetchone()[0]
+            return float(value or 0)
+        except sqlite3.Error:
+            return 0.0
+
+    def _safe_count(self, cursor, table_name: str, condition: str) -> int:
+        if not self._table_exists(cursor, table_name):
+            return 0
+        try:
+            cursor.execute(f"SELECT COUNT(*) FROM {table_name} WHERE {condition}")
+            return int(cursor.fetchone()[0] or 0)
+        except sqlite3.Error:
+            return 0
+
+    def refresh_statistics_board(self):
+        """Refreshes the sidebar metrics with safe database fallbacks."""
+        conn = None
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=30)
+            conn.execute("PRAGMA busy_timeout = 3000")
+            cursor = conn.cursor()
+
+            sale_table = "sales_invoices" if self._table_exists(cursor, "sales_invoices") else "sales"
+            sale_columns = self._table_columns(cursor, sale_table)
+            net_total_col = "net_total" if "net_total" in sale_columns else "amount" if "amount" in sale_columns else None
+            date_col = "date" if "date" in sale_columns else "created_at" if "created_at" in sale_columns else None
+            cash_sales = 0.0
+
+            if net_total_col and date_col:
+                total_sales = self._safe_sum(cursor, sale_table, net_total_col, date_col)
+                if "payment_method" in sale_columns:
+                    cash_sales = self._safe_sum(cursor, sale_table, net_total_col, date_col, "AND payment_method = 'Cash'")
+                    khata_sales = self._safe_sum(cursor, sale_table, net_total_col, date_col, "AND payment_method = 'Khata'")
+                elif "is_khata" in sale_columns:
+                    cash_sales = self._safe_sum(cursor, sale_table, net_total_col, date_col, "AND is_khata = 0")
+                    if "paid_amount" in sale_columns:
+                        cash_sales += self._safe_sum(cursor, sale_table, "paid_amount", date_col, "AND is_khata = 1")
+                    khata_sales = self._safe_sum(cursor, sale_table, net_total_col, date_col, "AND is_khata = 1")
+                else:
+                    khata_sales = 0.0
+                if self._is_valid_qt_object(self.sales_label):
+                    self.sales_label.setText(f"Today's Sales: {total_sales:,.0f}")
+                if self._is_valid_qt_object(self.sales_breakdown_label):
+                    self.sales_breakdown_label.setText(f"(Cash: {cash_sales:,.0f} | Khata: {khata_sales:,.0f})")
+            else:
+                if self._is_valid_qt_object(self.sales_label):
+                    self.sales_label.setText("Today's Sales: 0")
+                if self._is_valid_qt_object(self.sales_breakdown_label):
+                    self.sales_breakdown_label.setText("(Cash: 0 | Khata: 0)")
+
+            if self._table_exists(cursor, "inventory"):
+                inventory_columns = self._table_columns(cursor, "inventory")
+                if "current_stock" in inventory_columns:
+                    if "min_alert_level" in inventory_columns:
+                        count = self._safe_count(cursor, "inventory", "current_stock <= 0 OR current_stock <= min_alert_level")
+                    else:
+                        count = self._safe_count(cursor, "inventory", "current_stock <= 0")
+                    if self._is_valid_qt_object(self.stock_value_label):
+                        self.stock_value_label.setText(f"{count} Items")
+                else:
+                    if self._is_valid_qt_object(self.stock_value_label):
+                        self.stock_value_label.setText("0 Items")
+            else:
+                if self._is_valid_qt_object(self.stock_value_label):
+                    self.stock_value_label.setText("0 Items")
+
+            opening_balance = 0.0
+            if self._table_exists(cursor, "daily_cash_flow"):
+                daily_cash_columns = self._table_columns(cursor, "daily_cash_flow")
+                opening_col = "opening_balance" if "opening_balance" in daily_cash_columns else "opening_float" if "opening_float" in daily_cash_columns else None
+                if opening_col:
+                    try:
+                        cursor.execute(
+                            f"SELECT {opening_col} FROM daily_cash_flow WHERE DATE(date) = DATE('now', 'localtime') LIMIT 1"
+                        )
+                        row = cursor.fetchone()
+                        if row and row[0] is not None:
+                            opening_balance = float(row[0])
+                    except sqlite3.Error:
+                        opening_balance = 0.0
+
+            khata_recoveries = 0.0
+            if self._table_exists(cursor, "customer_ledger"):
+                ledger_columns = self._table_columns(cursor, "customer_ledger")
+                credit_col = "credit" if "credit" in ledger_columns else None
+                date_col_ledger = "transaction_date" if "transaction_date" in ledger_columns else None
+                if credit_col:
+                    khata_recoveries = self._safe_sum(cursor, "customer_ledger", credit_col, date_col_ledger)
+
+            cash_expenses = 0.0
+            if self._table_exists(cursor, "expenses"):
+                expense_columns = self._table_columns(cursor, "expenses")
+                amount_col = "amount" if "amount" in expense_columns else None
+                if amount_col:
+                    cash_expenses = self._safe_sum(cursor, "expenses", amount_col, "date" if "date" in expense_columns else None)
+
+            cash_in_hand = opening_balance + cash_sales + khata_recoveries - cash_expenses
+            if self._is_valid_qt_object(self.cash_label):
+                self.cash_label.setText(f"Cash In Hand: {cash_in_hand:,.0f}")
+            if self._is_valid_qt_object(self.sync_label):
+                self.sync_label.setText("Cloud Sync Status: <span style='color:#00f5d4;'>Active</span>")
+
+        except sqlite3.Error as exc:
+            print(f"DBError refreshing statistics board: {exc}")
+            if self._is_valid_qt_object(self.cash_label):
+                self.cash_label.setText("Cash In Hand: 0")
+            if self._is_valid_qt_object(self.sales_label):
+                self.sales_label.setText("Today's Sales: 0")
+            if self._is_valid_qt_object(self.sales_breakdown_label):
+                self.sales_breakdown_label.setText("(Cash: 0 | Khata: 0)")
+            if self._is_valid_qt_object(self.stock_value_label):
+                self.stock_value_label.setText("0 Items")
+            if self._is_valid_qt_object(self.sync_label):
+                self.sync_label.setText("Cloud Sync Status: <span style='color:#00f5d4;'>Active</span>")
+        except RuntimeError as exc:
+            print(f"RuntimeError refreshing statistics board: {exc}")
+            # This catch is specifically for already deleted C++ objects.
+            # No need to update UI if objects are gone.
+            if hasattr(self, "stats_timer") and self.stats_timer.isActive():
+                self.stats_timer.stop()
+        finally:
+            if conn:
+                conn.close()
+
+    def _module_handlers(self):
+        """Return the explicit, stable slot for every launchpad button."""
+        return {
+            "SALES COUNTER": self.open_sales_counter,
+            "STOCK MANAGER": self.open_stock_manager,
+            "RETURNS & HISTORY": self.open_returns_history,
+            "LEDGER": self.open_ledger,
+            "CCTV CAMERAS": self.open_dahua_camera,
+            "EXPENSE TRACKER": self.open_expense_tracker,
+            "PERFORMANCE REPORTS": self.open_reports,
+            "BARCODE GEN": self.open_barcode_generator,
+            "CASH FLOW": self.open_cash_flow,
+            "USER MANAGEMENT": self.open_user_management,
+            "SYSTEM SETTINGS": self.open_settings,
+            "MESSAGING": self.open_messaging,
+            "DATABASE": self.open_database_hub,
+            "AI ASSISTANT": self.open_ai_assistant,
+        }
+
+    def _launch_fresh(self, key, factory, *, maximized=False):
+        """Close and discard any old module, then display a new instance.
+
+        Top-level widgets are deliberately never reused.  A Python wrapper can
+        outlive its C++ QWidget, so retaining and re-showing it is a common
+        source of ``RuntimeError: Internal C++ object already deleted``.
+        """
+        old_window = self.active_windows.pop(key, None)
+        if self._is_valid_qt_object(old_window):
+            try:
+                old_window.close()
+                old_window.deleteLater()
+            except RuntimeError:
+                pass
+
+        try:
+            window = factory()
+            self.active_windows[key] = window
+            window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            window.destroyed.connect(lambda *_args, k=key: self.active_windows.pop(k, None))
+            window.destroyed.connect(lambda *_args: QTimer.singleShot(0, self.refresh_statistics_board))
+            if maximized:
+                window.showMaximized()
+            else:
+                window.show()
+            window.raise_()
+            window.activateWindow()
+            return window
+        except Exception as exc:
+            self.active_windows.pop(key, None)
+            LOG.exception("Unable to open module '%s'", key)
+            try:
+                log_dir = Path(__file__).resolve().parent.parent / "logs"
+                log_dir.mkdir(exist_ok=True)
+                with (log_dir / "crash_history.log").open("a", encoding="utf-8") as log_file:
+                    log_file.write(f"--- MODULE LOAD FAILED: {datetime.now().isoformat()} ---\n")
+                    log_file.write(f"Module: {key}\n")
+                    traceback.print_exc(file=log_file)
+                    log_file.write("---------------------------------------------------\n\n")
+            except OSError:
+                LOG.exception("Unable to write module launch failure log")
+            QMessageBox.critical(self, "Error Opening Module", f"Could not open the {key.replace('_', ' ')} module.\n\n{exc}")
+            return None
+
+    def open_sales_counter(self): return self._launch_fresh("sales_counter", lambda: SalesWindow(user_info=self.user_info), maximized=True)
+    def open_stock_manager(self): return self._launch_fresh("stock_manager", InventoryWindow, maximized=True)
+    def open_returns_history(self): return self._launch_fresh("returns_history", lambda: ReturnsHistoryWindow(user_info=self.user_info))
+    def open_ledger(self): return self._launch_fresh("ledger", lambda: LedgerDialog(parent=self))
+    def open_dahua_camera(self): return self._launch_fresh("dahua_camera", DahuaCameraWidget)
+    def open_expense_tracker(self): return self._launch_fresh("expense_tracker", ExpenseWindow)
+    def open_reports(self): return self._launch_fresh("reports", ReportsWindow, maximized=True)
+    def open_barcode_generator(self): return self._launch_fresh("barcode_generator", lambda: BarcodeGeneratorDialog(self))
+    def open_cash_flow(self): return self._launch_fresh("cash_flow", lambda: CashflowWindow(user_name=self.user_info.get("display_name", "Unknown")))
+    def open_backup(self): return self._launch_fresh("backup", lambda: BackupWindow(parent=self))
+    def open_user_management(self): return self._launch_fresh("user_management", lambda: UserManagementWindow(user_info=self.user_info))
+    def open_settings(self): return self._launch_fresh("settings", SystemSettingsWindow)
+    def open_db_config(self): return self._launch_fresh("db_config", DatabaseHubWidget)
+    def open_database_hub(self): return self._launch_fresh("database_hub", DatabaseHubWidget)
+    def open_ai_assistant(self): return self._launch_fresh("ai_assistant", AIAssistantWidget)
+    def open_messaging(self): return self._launch_fresh("messaging", lambda: MessagingWindow())
+
+    def _is_valid_qt_object(self, obj) -> bool:
+        """Checks if a Qt object is still valid and has not been deleted.
+        This helps prevent 'Internal C++ object already deleted' errors."""
+        if obj is None:
+            return False
+        try:
+            # Attempt to access a property that would fail on a deleted C++ object
+            # Using .parent() is generally safe as it returns None for top-level widgets
+            # or if the object is already deleted, it will raise a RuntimeError.
+            _ = obj.parent()
+            return True
+        except RuntimeError:
+            return False
+
+    def _close_active_windows(self):
+        for window in list(self.active_windows.values()):
+            if window is None:
+                continue
+            connection = getattr(window, "connection", None)
+            if isinstance(connection, sqlite3.Connection):
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+            try:
+                # Use _is_valid_qt_object before closing
+                if self._is_valid_qt_object(window):
+                    window.close()
+            except Exception:
+                pass
+        self.active_windows.clear()
+
+    def _handle_close_session_shutdown(self):
+        if hasattr(self, "stats_timer") and self.stats_timer.isActive():
+            self.stats_timer.stop()
+        self._perform_auto_backup()
+        self._close_active_windows()
+        if self.window(): # Check if window still exists before closing
+            self.window().close()
+        QApplication.instance().quit()
+
+    def _handle_logout(self):
+        reply = QMessageBox.question(self, 'Logout Confirmation', 'Are you sure you want to logout?',
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.No)
+
+        if reply == QMessageBox.StandardButton.Yes:
+            if hasattr(self, "stats_timer") and self.stats_timer.isActive():
+                self.stats_timer.stop()
+            self._perform_auto_backup()
+            self._close_active_windows()
+            self.logout_requested.emit()
+
+    def closeEvent(self, event):
+        """Ensures timers are stopped and resources are cleaned up on close."""
+        if hasattr(self, "stats_timer") and self.stats_timer.isActive():
+            self.stats_timer.stop()
+        self._close_active_windows()
+        event.accept()
+        self.deleteLater()
+
+    def _perform_auto_backup(self):
+        default_backup_path = get_resource_path("backups")
+        backup_dir = Path(default_backup_path); config_file = Path(get_resource_path("config.json"))
+        if config_file.exists():
+            try:
+                with open(config_file, 'r', encoding='utf-8') as f: config = json.load(f)
+                backup_dir = Path(config.get("backup_path", default_backup_path))
+            except (json.JSONDecodeError, IOError): pass
+        
+        backup_dir.mkdir(exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_filepath = backup_dir / f"AutoBackup_OnExit_{timestamp}.db"
+        try:
+            if os.path.exists(DB_PATH): shutil.copy(DB_PATH, backup_filepath); print(f"Auto-backup successful: {backup_filepath}")
+        except Exception as e: print(f"Auto-backup failed: {e}")
+
+    def apply_role(self) -> None:
+        display_name = self.user_info.get("display_name", "Unknown"); role = self.user_info.get("role", "Unknown")
+        if self._is_valid_qt_object(self.login_status):
+            self.login_status.setText(f"Login user : {display_name.upper()}")
+        
+        is_cashier = (role == "Cashier")
+        allowed_for_cashier = {"SALES COUNTER", "STOCK MANAGER", "CLOSE SESSION", "LEDGER"}
+        
+        for label, button in self.module_buttons.items():
+            if self._is_valid_qt_object(button):
+                permitted = not is_cashier or label in allowed_for_cashier
+                button.setVisible(permitted)
+                button.setEnabled(permitted)
+        if self._is_valid_qt_object(self.stats_panel):
+            self.stats_panel.setVisible(not is_cashier)
+
+# --- Main Application Window Shell ---
+
+class MainWindow(QMainWindow):
+    """Visual shell that hosts the main dashboard application."""
+    logout_requested = Signal()
+
+    def __init__(self, user_info: dict):
+        super().__init__()
+        self.setWindowTitle("Super Stationers & Sports")
+        self.resize(1400, 850)
+        self.setStyleSheet("QMainWindow { background:#F8FAFC; }")
+
+        dashboard = MainDashboardView(user_info)
+        dashboard.logout_requested.connect(self.logout_requested)
+        dashboard.fullscreen_requested.connect(self.toggle_fullscreen)
+        self.setCentralWidget(dashboard)
+
+        self.fullscreen_shortcut = QShortcut(QKeySequence("F12"), self)
+        self.fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
+
+        for button in dashboard.module_buttons.values():
+            glow = QGraphicsDropShadowEffect(button); glow.setBlurRadius(22); glow.setOffset(0, 0); glow.setColor(QColor(37, 99, 235, 155))
+            button.setGraphicsEffect(glow)
+
+    def toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showMaximized()
+        else:
+            self.showFullScreen()
+
+if __name__ == '__main__':
+    import sys
+    app = QApplication(sys.argv)
+    mock_user = {"display_name": "Hamid Zafar", "role": "Admin"}
+    window = MainWindow(user_info=mock_user)
+    window.show()
+    sys.exit(app.exec())

@@ -1,0 +1,549 @@
+"""Customer accounts, prefixed invoices, and payment ledger management."""
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+
+from utils.db_path_resolver import get_resource_path
+
+try:
+    # SuperPOS uses PySide6.  Do not create a PyQt6 widget here: passing a
+    # PySide6 Qt.WidgetAttribute to a PyQt6 QWidget causes setAttribute's
+    # "unexpected type 'WidgetAttribute'" error.
+    from PySide6.QtCore import Qt, QUrl, Slot
+    from PySide6.QtGui import QAction, QDesktopServices, QTextDocument
+    from PySide6.QtWidgets import (
+        QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+        QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+        QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+        QVBoxLayout, QWidget,
+    )
+except ImportError:
+    from PyQt6.QtCore import Qt, QUrl, Slot
+    from PyQt6.QtGui import QAction, QDesktopServices, QTextDocument
+    from PyQt6.QtWidgets import (
+        QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+        QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+        QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+        QVBoxLayout, QWidget,
+    )
+
+from utils.pdf_utils import export_html_to_pdf
+
+
+class CustomerEditDialog(QDialog):
+    """A dialog for editing an existing customer's details."""
+    def __init__(self, customer_data: sqlite3.Row, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit Customer Account")
+        self.setMinimumWidth(400)
+        
+        layout = QFormLayout(self)
+        self.name_input = QLineEdit(customer_data['name'])
+        self.phone_input = QLineEdit(customer_data['phone'])
+        
+        layout.addRow("Full Name / Shop:", self.name_input)
+        layout.addRow("Phone Number:", self.phone_input)
+        
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addRow(buttons)
+
+    def get_details(self) -> dict[str, str]:
+        """Returns the updated customer details."""
+        return {
+            "name": self.name_input.text().strip(),
+            "phone": self.phone_input.text().strip() or None
+        }
+
+
+class CustomerWindow(QWidget):
+    """Customer directory with per-account invoice prefixes and payment ledger."""
+
+    def __init__(self, database: str | Path | sqlite3.Connection = None, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        if database is None:
+            database = get_resource_path("super_pos.db")
+        self.connection = database if isinstance(database, sqlite3.Connection) else sqlite3.connect(str(database))
+        self.connection.row_factory = sqlite3.Row
+        self.selected_customer_id: int | None = None
+        self._ensure_schema()
+        self._build_ui()
+        self.load_customers()
+
+    def closeEvent(self, event):
+        connection = getattr(self, "connection", None)
+        if connection is not None:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+            self.connection = None
+        event.accept()
+        self.deleteLater()
+
+    def _ensure_schema(self) -> None:
+        self.connection.executescript("""
+            CREATE TABLE IF NOT EXISTS customers (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                phone TEXT, address TEXT, prefix_code TEXT UNIQUE, is_khata INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS customer_ledger (
+                id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL,
+                transaction_date TEXT NOT NULL, invoice_no TEXT,
+                debit REAL NOT NULL DEFAULT 0, credit REAL NOT NULL DEFAULT 0,
+                note TEXT, description TEXT, FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS invoice_counters (
+                counter_key TEXT PRIMARY KEY, last_number INTEGER NOT NULL DEFAULT 0
+            );
+        """)
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(customers)")}
+        if "phone" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN phone TEXT")
+        if "address" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN address TEXT")
+        if "prefix_code" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN prefix_code TEXT")
+        if "balance" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN balance REAL NOT NULL DEFAULT 0")
+        if "current_balance" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN current_balance REAL NOT NULL DEFAULT 0")
+        ledger_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(customer_ledger)")}
+        if "description" not in ledger_columns: self.connection.execute("ALTER TABLE customer_ledger ADD COLUMN description TEXT")
+        self._assign_missing_prefixes()
+        self.connection.commit()
+
+    @staticmethod
+    def prefix_from_sequence(sequence: int) -> str:
+        """Convert 1, 2 ... 26, 27, 28 into A, B ... Z, AA, AB."""
+        result = ""
+        while sequence:
+            sequence, remainder = divmod(sequence - 1, 26)
+            result = chr(65 + remainder) + result
+        return result
+
+    def _assign_missing_prefixes(self) -> None:
+        used = {row["prefix_code"] for row in self.connection.execute("SELECT prefix_code FROM customers WHERE prefix_code IS NOT NULL")}
+        sequence = 1
+        for customer in self.connection.execute("SELECT id FROM customers WHERE prefix_code IS NULL OR TRIM(prefix_code)='' ORDER BY id"):
+            while self.prefix_from_sequence(sequence) in used: sequence += 1
+            prefix = self.prefix_from_sequence(sequence)
+            self.connection.execute("UPDATE customers SET prefix_code=? WHERE id=?", (prefix, customer["id"]))
+            used.add(prefix); sequence += 1
+
+    def next_invoice_number(self, customer_id: int | None = None) -> str:
+        """Create continuous walk-in numbers or independent A1/B1/AA1 account series."""
+        if customer_id is None:
+            counter_key, prefix = "walk_in", ""
+        else:
+            row = self.connection.execute("SELECT prefix_code FROM customers WHERE id=?", (customer_id,)).fetchone()
+            if row is None: raise ValueError("Customer account does not exist.")
+            counter_key, prefix = f"customer_{customer_id}", row["prefix_code"]
+        with self.connection:
+            self.connection.execute("INSERT OR IGNORE INTO invoice_counters(counter_key,last_number) VALUES(?,0)", (counter_key,))
+            self.connection.execute("UPDATE invoice_counters SET last_number=last_number+1 WHERE counter_key=?", (counter_key,))
+            number = self.connection.execute("SELECT last_number FROM invoice_counters WHERE counter_key=?", (counter_key,)).fetchone()[0]
+        return f"{prefix}{number}"
+
+    def _build_ui(self) -> None:
+        self.setWindowTitle("Customer Accounts & Advanced Invoice Ledger")
+        self.setMinimumSize(1200, 720)
+        self.setStyleSheet("""
+            QWidget { background:#F8FAFC; color:#1E293B; font-family:'Segoe UI'; font-size:13px; }
+            QFrame#panel { background:#FFFFFF; border:1px solid #E2E8F0; border-radius:10px; }
+            QLabel#title { color:#1E293B; font-size:24px; font-weight:700; letter-spacing:1px; }
+            QLabel#section { color:#1E3A8A; font-size:16px; font-weight:700; }
+            QLineEdit, QDoubleSpinBox { background:#FFFFFF; color:#1E293B; border:1px solid #94A3B8; border-radius:6px; padding:8px; font-weight:600; }
+            QLineEdit:focus, QDoubleSpinBox:focus { border:2px solid #2563EB; }
+            QTableWidget { background:#FFFFFF; border:1px solid #E2E8F0; border-radius:8px; gridline-color:#94A3B8; color:#0F172A; alternate-background-color:#F1F5F9; }
+            QTableWidget::item { padding:8px; border:1px solid #F1F5F9; }
+            QTableWidget::item:alternate { background-color:#F1F5F9; }
+            QHeaderView::section { background:#1E3A8A; color:#FFFFFF; border:0; padding:12px; font-weight:700; height:35px; }
+            QPushButton { background:#2563EB; color:#FFFFFF; border:1px solid #2563EB; border-radius:8px; padding:9px 14px; font-weight:700; }
+            QPushButton:hover { background:#1D4ED8; }
+        """)
+        root = QVBoxLayout(self); root.setContentsMargins(18, 16, 18, 18); root.setSpacing(12)
+        title = QLabel("CUSTOMER ACCOUNTS  //  ADVANCED INVOICE LEDGER"); title.setObjectName("title"); root.addWidget(title)
+        search_panel = QFrame(); search_panel.setObjectName("panel"); search_layout = QHBoxLayout(search_panel)
+        self.search_input = QLineEdit(); self.search_input.setPlaceholderText("SMART LIVE SEARCH — name, shop prefix, or phone number..."); self.search_input.textChanged.connect(self.load_customers)
+        add_customer = QPushButton("Add Customer Account"); add_customer.clicked.connect(self.show_customer_dialog)
+        search_layout.addWidget(self.search_input, 1); search_layout.addWidget(add_customer); root.addWidget(search_panel)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.customer_table = QTableWidget(0, 6); self.customer_table.setHorizontalHeaderLabels(("Customer ID", "Prefix", "Full Name / Shop", "Phone", "Credit Balance", "Last Transaction"))
+        self.customer_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); self.customer_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); self.customer_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.customer_table.setShowGrid(True); self.customer_table.itemSelectionChanged.connect(self.load_selected_customer)
+        self.customer_table.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+        self._create_customer_actions()
+        customer_header = self.customer_table.horizontalHeader()
+        customer_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        customer_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        customer_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        customer_header.resizeSection(2, 185)
+        customer_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        customer_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        customer_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        splitter.addWidget(self.customer_table)
+        detail = QFrame(); detail.setObjectName("panel"); detail_layout = QVBoxLayout(detail)
+        self.customer_name_label = QLabel("Select a customer account"); self.customer_name_label.setObjectName("section")
+        self.customer_summary_label = QLabel("Prefix: —\nBalance: Rs 0.00")
+        ledger_actions = QHBoxLayout()
+        self.previous_credit_button = QPushButton("Add Previous Udhar"); self.previous_credit_button.clicked.connect(self.add_previous_credit); self.previous_credit_button.setEnabled(False)
+        self.receive_payment_button = QPushButton("Receive Payment"); self.receive_payment_button.clicked.connect(self.receive_payment); self.receive_payment_button.setEnabled(False)
+        self.export_pdf_button = QPushButton("Export PDF Statement"); self.export_pdf_button.clicked.connect(self.export_pdf_statement); self.export_pdf_button.setEnabled(False)
+        detail_layout.addWidget(self.customer_name_label); detail_layout.addWidget(self.customer_summary_label)
+        ledger_actions.addWidget(self.previous_credit_button); ledger_actions.addWidget(self.receive_payment_button); ledger_actions.addWidget(self.export_pdf_button); detail_layout.addLayout(ledger_actions)
+        detail_layout.addWidget(QLabel("TRANSACTION HISTORY"))
+        self.ledger_table = QTableWidget(0, 6); self.ledger_table.setHorizontalHeaderLabels(("Date", "Invoice #", "Total Bill", "Paid Cash", "Remaining Added to Khata", "Running Balance")); self.ledger_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.ledger_table.setShowGrid(True); self.ledger_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        # Allow actions on the ledger table (right-click) such as deleting a transaction
+        self.ledger_table.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+        delete_txn_action = QAction("Delete Transaction", self)
+        delete_txn_action.triggered.connect(self.delete_selected_ledger_entry)
+        self.ledger_table.addAction(delete_txn_action)
+        detail_layout.addWidget(self.ledger_table, 1); splitter.addWidget(detail); splitter.setSizes([650, 550]); root.addWidget(splitter, 1)
+
+    def _create_customer_actions(self):
+        edit_action = QAction("Edit Customer", self)
+        edit_action.triggered.connect(self.edit_selected_customer)
+        self.customer_table.addAction(edit_action)
+        
+        delete_action = QAction("Delete Customer", self)
+        delete_action.triggered.connect(self.delete_selected_customer)
+        self.customer_table.addAction(delete_action)
+
+    def load_customers(self) -> None:
+        term = self.search_input.text().strip(); like = f"%{term}%"
+        rows = self.connection.execute("""
+            SELECT c.id,c.prefix_code,c.name,c.phone,
+                   COALESCE(SUM(l.debit-l.credit),0) AS balance,
+                   MAX(l.transaction_date) AS last_transaction
+            FROM customers c LEFT JOIN customer_ledger l ON l.customer_id=c.id
+            WHERE c.name LIKE ? OR c.prefix_code LIKE ? OR COALESCE(c.phone,'') LIKE ?
+            GROUP BY c.id ORDER BY c.name COLLATE NOCASE
+        """, (like, like, like)).fetchall()
+        self.customer_table.setRowCount(0)
+        for customer in rows:
+            row = self.customer_table.rowCount(); self.customer_table.insertRow(row)
+            values = (str(customer["id"]), customer["prefix_code"], customer["name"], customer["phone"] or "—", f"Rs {float(customer['balance']):,.2f}", customer["last_transaction"] or "—")
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 0: item.setData(Qt.ItemDataRole.UserRole, customer["id"])
+                if column == 4: item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.customer_table.setItem(row, column, item)
+
+    def load_selected_customer(self) -> None:
+        selected_indexes = self.customer_table.selectionModel().selectedRows()
+        if not selected_indexes:
+            self.selected_customer_id = None
+            self.customer_name_label.setText("Select a customer account")
+            self.customer_summary_label.setText("Prefix: —\nBalance: Rs 0.00")
+            self.ledger_table.setRowCount(0)
+            self.previous_credit_button.setEnabled(False)
+            self.receive_payment_button.setEnabled(False)
+            self.export_pdf_button.setEnabled(False)
+            return
+            
+        customer_item = self.customer_table.item(selected_indexes[0].row(), 0)
+        if not customer_item: return
+        
+        customer_id = customer_item.data(Qt.ItemDataRole.UserRole)
+        self.selected_customer_id = customer_id
+        customer = self.connection.execute("SELECT * FROM customers WHERE id=?", (customer_id,)).fetchone()
+        if customer is None: return
+        
+        self.customer_name_label.setText(customer["name"])
+        self.previous_credit_button.setEnabled(True)
+        self.receive_payment_button.setEnabled(True)
+        self.export_pdf_button.setEnabled(True)
+        
+        ledger_rows = self.connection.execute("SELECT * FROM customer_ledger WHERE customer_id=? ORDER BY transaction_date,id", (customer_id,)).fetchall()
+        self.ledger_table.setRowCount(0); balance = 0.0
+        for entry in ledger_rows:
+            debit_val = float(entry["debit"])
+            credit_val = float(entry["credit"])
+            balance += debit_val - credit_val
+            sale_row = None
+            if entry["invoice_no"]:
+                sale_row = self.connection.execute("SELECT net_total, paid_amount, credit_amount FROM sales WHERE invoice_no=? LIMIT 1", (entry["invoice_no"],)).fetchone()
+            total_bill = 0.0
+            paid_cash = 0.0
+            if sale_row is not None:
+                total_bill = float(sale_row["net_total"] or sale_row["credit_amount"] or 0.0)
+                paid_cash = float(sale_row["paid_amount"] or 0.0)
+            remaining_added = debit_val if debit_val > 0 else max(0.0, total_bill - paid_cash)
+            if entry["invoice_no"] and sale_row is None and credit_val > 0:
+                remaining_added = 0.0
+            row = self.ledger_table.rowCount(); self.ledger_table.insertRow(row)
+            values = (
+                entry["transaction_date"],
+                entry["invoice_no"] or (entry["description"] or entry["note"] or "Payment"),
+                f"Rs {total_bill:,.2f}",
+                f"Rs {paid_cash:,.2f}",
+                f"Rs {remaining_added:,.2f}",
+                f"Rs {balance:,.2f}",
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, entry["id"])
+                if column == 2:
+                    item.setData(Qt.ItemDataRole.UserRole, total_bill)
+                if column == 3:
+                    item.setData(Qt.ItemDataRole.UserRole, paid_cash)
+                if column == 4:
+                    item.setData(Qt.ItemDataRole.UserRole, remaining_added)
+                if column > 1:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.ledger_table.setItem(row, column, item)
+        self.customer_summary_label.setText(f"Prefix Code: {customer['prefix_code']}\nCurrent Credit Balance: Rs {balance:,.2f}")
+
+    def show_customer_dialog(self) -> None:
+        dialog = QDialog(self); dialog.setWindowTitle("Add Customer Account")
+        form = QFormLayout(dialog); name = QLineEdit(); phone = QLineEdit()
+        name.setPlaceholderText("Shop or customer name"); phone.setPlaceholderText("Phone number")
+        form.addRow("Full Name / Shop:", name); form.addRow("Phone Number:", phone)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel); form.addRow(buttons)
+        buttons.rejected.connect(dialog.reject)
+        
+        def save_customer() -> None:
+            if not name.text().strip(): 
+                QMessageBox.warning(dialog, "Name Required", "Enter the customer or shop name.")
+                return
+            try:
+                with self.connection:
+                    cursor = self.connection.execute(
+                        "INSERT INTO customers(name,phone,is_khata) VALUES(?,?,1)",
+                        (name.text().strip(), phone.text().strip() or None),
+                    )
+                    customer_id = cursor.lastrowid
+                    self._assign_missing_prefixes()
+                self.load_customers()
+                for row in range(self.customer_table.rowCount()):
+                    if self.customer_table.item(row, 0).data(Qt.ItemDataRole.UserRole) == customer_id:
+                        self.customer_table.selectRow(row)
+                        break
+                dialog.accept()
+            except sqlite3.Error as error:
+                QMessageBox.critical(dialog, "Customer Not Added", f"Could not create the customer account.\n{error}")
+
+        buttons.accepted.connect(save_customer)
+        dialog.exec()
+
+    @Slot()
+    def edit_selected_customer(self):
+        if self.selected_customer_id is None:
+            QMessageBox.information(self, "No Customer Selected", "Please select a customer from the table to edit.")
+            return
+
+        customer_data = self.connection.execute("SELECT * FROM customers WHERE id = ?", (self.selected_customer_id,)).fetchone()
+        if not customer_data:
+            QMessageBox.critical(self, "Error", "Could not find the selected customer in the database.")
+            return
+
+        dialog = CustomerEditDialog(customer_data, self)
+        if dialog.exec():
+            details = dialog.get_details()
+            if not details['name']:
+                QMessageBox.warning(self, "Name Required", "Customer name cannot be empty.")
+                return
+
+            try:
+                with self.connection:
+                    self.connection.execute(
+                        "UPDATE customers SET name = ?, phone = ? WHERE id = ?",
+                        (details['name'], details['phone'], self.selected_customer_id)
+                    )
+                self._refresh_selected_customer()
+            except sqlite3.Error as e:
+                QMessageBox.critical(self, "Update Failed", f"Could not update customer details.\n{e}")
+                
+    @Slot()
+    def delete_selected_customer(self):
+        if self.selected_customer_id is None:
+            QMessageBox.information(self, "No Customer Selected", "Please select a customer from the table to delete.")
+            return
+            
+        balance_row = self.connection.execute("SELECT SUM(debit - credit) as balance FROM customer_ledger WHERE customer_id = ?", (self.selected_customer_id,)).fetchone()
+        balance = balance_row['balance'] if balance_row and balance_row['balance'] is not None else 0
+
+        if balance != 0:
+            QMessageBox.warning(self, "Deletion Prevented", f"Cannot delete customer with an outstanding balance of Rs {balance:,.2f}. Please clear the ledger first.")
+            return
+
+        customer_name = self.customer_name_label.text()
+        reply = QMessageBox.question(self, "Confirm Deletion", f"Are you sure you want to delete the customer '{customer_name}'? This action cannot be undone.", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+
+        if reply == QMessageBox.StandardButton.Yes:
+            try:
+                with self.connection:
+                    # Foreign key with ON DELETE CASCADE should handle ledger entries
+                    self.connection.execute("DELETE FROM customers WHERE id = ?", (self.selected_customer_id,))
+                
+                self.selected_customer_id = None
+                self.load_customers()
+                self.load_selected_customer() # Resets the detail view
+                QMessageBox.information(self, "Success", f"Customer '{customer_name}' has been deleted.")
+            except sqlite3.Error as e:
+                QMessageBox.critical(self, "Deletion Failed", f"Could not delete the customer.\n{e}")
+
+    def receive_payment(self) -> None:
+        if self.selected_customer_id is None: return
+        dialog = QDialog(self); dialog.setWindowTitle("Receive Payment")
+        form = QFormLayout(dialog); amount = QDoubleSpinBox(); amount.setRange(0.01, 99_999_999); amount.setDecimals(2); amount.setPrefix("Rs "); note = QLineEdit(); note.setPlaceholderText("Optional payment note")
+        form.addRow("Amount Received:", amount); form.addRow("Note:", note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel); form.addRow(buttons); buttons.rejected.connect(dialog.reject)
+        def post_payment() -> None:
+            with self.connection:
+                self.connection.execute("INSERT INTO customer_ledger(customer_id,transaction_date,credit,note) VALUES(?,?,?,?)", (self.selected_customer_id, datetime.now().isoformat(timespec="seconds"), amount.value(), note.text().strip() or "Cash recovery"))
+            dialog.accept(); self._refresh_selected_customer()
+        buttons.accepted.connect(post_payment); dialog.exec()
+
+    @Slot()
+    def delete_selected_ledger_entry(self) -> None:
+        """Delete the currently-selected transaction from the customer's ledger.
+
+        This will remove the row from `customer_ledger`, optionally adjust
+        a `current_balance` column on `customers` if present, commit the
+        change and refresh the displayed ledger.
+        """
+        if self.selected_customer_id is None:
+            QMessageBox.information(self, "No Customer Selected", "Please select a customer first.")
+            return
+
+        selected_row = self.ledger_table.currentRow()
+        if selected_row < 0:
+            QMessageBox.warning(self, "Selection Error", "Please select a transaction to delete from the ledger.")
+            return
+
+        id_item = self.ledger_table.item(selected_row, 0)
+        if id_item is None:
+            QMessageBox.warning(self, "Selection Error", "Selected row invalid.")
+            return
+
+        txn_id = id_item.data(Qt.ItemDataRole.UserRole)
+        if txn_id is None:
+            QMessageBox.warning(self, "Selection Error", "Could not determine the transaction id for the selected row.")
+            return
+
+        debit = 0.0
+        credit = 0.0
+        debit_item = self.ledger_table.item(selected_row, 2)
+        credit_item = self.ledger_table.item(selected_row, 3)
+        try:
+            if debit_item is not None:
+                debit = float(debit_item.data(Qt.ItemDataRole.UserRole) or 0.0)
+            if credit_item is not None:
+                credit = float(credit_item.data(Qt.ItemDataRole.UserRole) or 0.0)
+        except Exception:
+            QMessageBox.critical(self, "Parse Error", "Could not parse numeric amounts for the selected transaction.")
+            return
+
+        net_effect = debit - credit
+
+        reply = QMessageBox.question(
+            self,
+            "Confirm Delete",
+            "Kya aap waqai yeh statement entry delete karna chahte hain?\nIs se total balance update ho jaye ga.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            # Perform deletion and optional balance adjustment inside a transaction
+            with self.connection:
+                cur = self.connection.execute("DELETE FROM customer_ledger WHERE id = ?", (txn_id,))
+                # If the customers table has a `current_balance` column, adjust it
+                cols = {row["name"] for row in self.connection.execute("PRAGMA table_info(customers)")}
+                if "current_balance" in cols:
+                    # subtract the net effect of the deleted row from stored balance
+                    self.connection.execute(
+                        "UPDATE customers SET current_balance = COALESCE(current_balance,0) - ? WHERE id = ?",
+                        (net_effect, self.selected_customer_id),
+                    )
+
+            QMessageBox.information(self, "Deleted", "Transaction successfully deleted.")
+            # Refresh the ledger view for the active customer
+            self.load_selected_customer()
+        except sqlite3.Error as e:
+            QMessageBox.critical(self, "Database Error", f"Could not delete transaction: {e}")
+
+    def add_previous_credit(self) -> None:
+        """Record a customer's pre-existing udhar/opening balance as ledger debit."""
+        if self.selected_customer_id is None: return
+        dialog = QDialog(self); dialog.setWindowTitle("Add Previous Udhar / Opening Balance")
+        form = QFormLayout(dialog)
+        amount = QDoubleSpinBox(); amount.setRange(0.01, 99_999_999); amount.setDecimals(2); amount.setPrefix("Rs ")
+        note = QLineEdit(); note.setPlaceholderText("Optional note, e.g. Previous balance")
+        form.addRow("Previous Udhar Amount:", amount); form.addRow("Note:", note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        form.addRow(buttons); buttons.rejected.connect(dialog.reject)
+        def post_opening_balance() -> None:
+            try:
+                with self.connection:
+                    self.connection.execute(
+                        "INSERT INTO customer_ledger(customer_id,transaction_date,invoice_no,debit,note) VALUES(?,?,?,?,?)",
+                        (self.selected_customer_id, datetime.now().isoformat(timespec="seconds"), "Opening Balance", amount.value(), note.text().strip() or "Previous udhar"),
+                    )
+            except sqlite3.Error as error:
+                QMessageBox.critical(dialog, "Opening Balance Not Saved", f"Could not save previous udhar.\n{error}")
+                return
+            dialog.accept(); self._refresh_selected_customer()
+        buttons.accepted.connect(post_opening_balance); dialog.exec()
+
+    def _refresh_selected_customer(self) -> None:
+        """Reload directory and restore the active customer's ledger selection."""
+        customer_id = self.selected_customer_id
+        current_row = self.customer_table.currentRow()
+        self.load_customers()
+        if customer_id is None: return
+        
+        # Find and re-select
+        for row in range(self.customer_table.rowCount()):
+            item = self.customer_table.item(row, 0)
+            if item and item.data(Qt.ItemDataRole.UserRole) == customer_id:
+                self.customer_table.selectRow(row)
+                return
+
+    def export_pdf_statement(self) -> None:
+        """Export the selected customer's complete running ledger as a styled PDF."""
+        if self.selected_customer_id is None: return
+        customer = self.connection.execute("SELECT * FROM customers WHERE id=?", (self.selected_customer_id,)).fetchone()
+        ledger_rows = self.connection.execute("SELECT * FROM customer_ledger WHERE customer_id=? ORDER BY transaction_date,id", (self.selected_customer_id,)).fetchall()
+        safe_name = "_".join("".join(char for char in customer["name"] if char.isalnum() or char in " -_").split()) or "Customer"
+        default_name = f"Statement_{safe_name}_{datetime.now():%Y-%m-%d}.pdf"
+        file_path, _ = QFileDialog.getSaveFileName(self, "Export PDF Statement", default_name, "PDF Files (*.pdf)")
+        if not file_path: return
+        if not file_path.lower().endswith(".pdf"): file_path += ".pdf"
+        balance = 0.0; rows_html = ""
+        for entry in ledger_rows:
+            debit, credit = float(entry["debit"]), float(entry["credit"]); balance += debit - credit
+            rows_html += f"<tr><td>{entry['transaction_date'][:19]}</td><td>{entry['invoice_no'] or 'Cash Payment'}</td><td>Rs {debit:,.2f}</td><td>Rs {credit:,.2f}</td><td>Rs {balance:,.2f}</td></tr>"
+        html = f"""
+            <html><body>
+            <h1 style='text-align:center;margin-bottom:4px'>SUPER STATIONERS &amp; SPORTS</h1>
+            <p class='muted' style='text-align:center;margin:0 0 10px 0'>Retail &amp; Wholesale Stationers | Lalamusa</p>
+            <div class='card'>
+                <table style='font-size:9pt'>
+                    <tr><td><b>Customer:</b> {customer['name']}</td><td><b>Prefix:</b> {customer['prefix_code']}</td></tr>
+                    <tr><td><b>Phone:</b> {customer['phone'] or 'Not provided'}</td><td><b>Generated:</b> {datetime.now():%d-%b-%Y %I:%M %p}</td></tr>
+                </table>
+            </div>
+            <div class='summary'>Current Outstanding Balance: Rs. {balance:,.2f}</div>
+            <table style='margin-top:10px'><thead><tr><th>Date</th><th>Invoice / Ref ID</th><th>Debit / Borrowed</th><th>Credit / Paid</th><th>Running Balance</th></tr></thead><tbody>{rows_html or '<tr><td colspan="5" style="text-align:center">No transactions available.</td></tr>'}</tbody></table>
+            <div class='footer'>Thank you for your business.</div>
+            </body></html>
+        """
+        try:
+            export_html_to_pdf(html, file_path, title=f"Khata Statement - {customer['name']}")
+        except Exception as error:
+            QMessageBox.critical(self, "PDF Export Failed", f"Could not create the PDF statement.\n{error}"); return
+        QMessageBox.information(self, "PDF Statement Created", "The PDF statement was created successfully.")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(file_path))
+
+
+if __name__ == "__main__":
+    import sys
+    app = QApplication(sys.argv)
+    window = CustomerWindow()
+    window.show()
+    sys.exit(app.exec())

@@ -1,0 +1,1010 @@
+--- CRASH LOG: 2026-07-22T23:43:51.061028 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 332, in refresh_statistics_board
+    self.sales_label.setText(f"Today's Sales: {total_sales:,.0f}")
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: libshiboken: Internal C++ object (PySide6.QtWidgets.QLabel) already deleted.
+
+==================================================
+--- MODULE LOAD FAILED: 2026-07-23T16:07:05.382929 ---
+Module: SYSTEM SETTINGS
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 448, in open_module
+    window_instance = SystemSettingsWindow()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\system_settings_window.py", line 49, in __init__
+    self._init_ui()
+    ~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\system_settings_window.py", line 68, in _init_ui
+    self.tabs.addTab(self._create_appearance_tab(), "Appearance")
+                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\system_settings_window.py", line 90, in _create_appearance_tab
+    self.theme_combo.currentTextChanged.connect(self._on_theme_changed)
+                                                ^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'SystemSettingsWindow' object has no attribute '_on_theme_changed'
+---------------------------------------------------
+
+--- MODULE LOAD FAILED: 2026-07-23T16:10:18.520925 ---
+Module: SYSTEM SETTINGS
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 448, in open_module
+    window_instance = SystemSettingsWindow()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\system_settings_window.py", line 49, in __init__
+    self._init_ui()
+    ~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\system_settings_window.py", line 68, in _init_ui
+    self.tabs.addTab(self._create_appearance_tab(), "Appearance")
+                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\system_settings_window.py", line 90, in _create_appearance_tab
+    self.theme_combo.currentTextChanged.connect(self._on_theme_changed)
+                                                ^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'SystemSettingsWindow' object has no attribute '_on_theme_changed'
+---------------------------------------------------
+
+--- MODULE LOAD FAILED: 2026-07-23T16:46:55.083201 ---
+Module: settings
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 457, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\system_settings_window.py", line 49, in __init__
+    self._init_ui()
+    ~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\system_settings_window.py", line 68, in _init_ui
+    self.tabs.addTab(self._create_appearance_tab(), "Appearance")
+                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\system_settings_window.py", line 90, in _create_appearance_tab
+    self.theme_combo.currentTextChanged.connect(self._on_theme_changed)
+                                                ^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'SystemSettingsWindow' object has no attribute '_on_theme_changed'
+---------------------------------------------------
+
+--- CRASH LOG: 2026-07-23T16:49:06.895856 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 38, in closeEvent
+    self.load_categories()
+    ~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 177, in load_categories
+    categories = [row["category"] for row in self.connection.execute("SELECT DISTINCT category FROM products WHERE TRIM(category) <> '' ORDER BY category COLLATE NOCASE")]
+                                             ^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'execute'
+
+==================================================
+--- CRASH LOG: 2026-07-23T16:49:16.861693 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 38, in closeEvent
+    self.load_categories()
+    ~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 177, in load_categories
+    categories = [row["category"] for row in self.connection.execute("SELECT DISTINCT category FROM products WHERE TRIM(category) <> '' ORDER BY category COLLATE NOCASE")]
+                                             ^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'execute'
+
+==================================================
+--- CRASH LOG: 2026-07-23T16:49:36.133975 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 38, in closeEvent
+    self.load_categories()
+    ~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 177, in load_categories
+    categories = [row["category"] for row in self.connection.execute("SELECT DISTINCT category FROM products WHERE TRIM(category) <> '' ORDER BY category COLLATE NOCASE")]
+                                             ^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'execute'
+
+==================================================
+--- CRASH LOG: 2026-07-23T16:53:28.024849 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 38, in closeEvent
+    self.load_categories()
+    ~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 177, in load_categories
+    categories = [row["category"] for row in self.connection.execute("SELECT DISTINCT category FROM products WHERE TRIM(category) <> '' ORDER BY category COLLATE NOCASE")]
+                                             ^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'execute'
+
+==================================================
+--- MODULE LOAD FAILED: 2026-07-23T16:57:25.946651 ---
+Module: customer_ledger
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 459, in _launch_fresh
+    window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: setAttribute(self, attribute: Qt.WidgetAttribute, on: bool = True): argument 1 has unexpected type 'WidgetAttribute'
+---------------------------------------------------
+
+--- CRASH LOG: 2026-07-23T17:36:23.960733 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 221, in <lambda>
+    a5 = QPushButton("Checkout & A5 Print"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5")); bottom.addWidget(thermal); bottom.addWidget(a5)
+                                                                                                      ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 415, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 514, in print_invoice
+    self.hw_manager.print_report(html_template, title=f"Invoice_{invoice}")
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\hardware_manager.py", line 148, in print_report
+    preview.paintRequested.connect(doc.print_)
+                                   ^^^^^^^^^^
+AttributeError: 'QTextDocument' object has no attribute 'print_'. Did you mean: 'print'?
+
+==================================================
+--- CRASH LOG: 2026-07-23T17:36:40.109446 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 220, in <lambda>
+    bottom.addWidget(self.retail_bill_discount_input); bottom.addStretch(); thermal = QPushButton("Checkout & Thermal Print"); thermal.setObjectName("checkout"); thermal.clicked.connect(lambda: self.checkout("thermal"))
+                                                                                                                                                                                                  ~~~~~~~~~~~~~^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 415, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 473, in print_invoice
+    self.hw_manager.print_thermal_receipt(html_template)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\hardware_manager.py", line 123, in print_thermal_receipt
+    printer.setPageSize(QPrinter.PageSize.Custom)
+                        ^^^^^^^^^^^^^^^^^
+AttributeError: type object 'QPrinter' has no attribute 'PageSize'. Did you mean: 'setPageSize'?
+
+==================================================
+--- CRASH LOG: 2026-07-23T17:40:04.689900 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 220, in <lambda>
+    bottom.addWidget(self.retail_bill_discount_input); bottom.addStretch(); thermal = QPushButton("Checkout & Thermal Print"); thermal.setObjectName("checkout"); thermal.clicked.connect(lambda: self.checkout("thermal"))
+                                                                                                                                                                                                  ~~~~~~~~~~~~~^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 415, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 473, in print_invoice
+    self.hw_manager.print_thermal_receipt(html_template)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\hardware_manager.py", line 72, in print_thermal_receipt
+    printer.setPageMargins(QMarginsF(2, 2, 2, 2), QPageSize.Unit.Millimeter)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: 'PySide6.QtGui.QPagedPaintDevice.setPageMargins' called with wrong argument types:
+  PySide6.QtGui.QPagedPaintDevice.setPageMargins(QMarginsF, Unit)
+Supported signatures:
+  PySide6.QtGui.QPagedPaintDevice.setPageMargins(margins: PySide6.QtCore.QMarginsF | PySide6.QtCore.QMargins, /, units: PySide6.QtGui.QPageLayout.Unit = Instance(QPageLayout.Millimeter))
+
+==================================================
+--- CRASH LOG: 2026-07-23T17:40:08.279187 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 221, in <lambda>
+    a5 = QPushButton("Checkout & A5 Print"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5")); bottom.addWidget(thermal); bottom.addWidget(a5)
+                                                                                                      ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 415, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 514, in print_invoice
+    self.hw_manager.print_report(html_template, title=f"Invoice_{invoice}")
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\hardware_manager.py", line 84, in print_report
+    printer.setPageMargins(QMarginsF(8, 8, 8, 8), QPageSize.Unit.Millimeter)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: 'PySide6.QtGui.QPagedPaintDevice.setPageMargins' called with wrong argument types:
+  PySide6.QtGui.QPagedPaintDevice.setPageMargins(QMarginsF, Unit)
+Supported signatures:
+  PySide6.QtGui.QPagedPaintDevice.setPageMargins(margins: PySide6.QtCore.QMarginsF | PySide6.QtCore.QMargins, /, units: PySide6.QtGui.QPageLayout.Unit = Instance(QPageLayout.Millimeter))
+
+==================================================
+--- CRASH LOG: 2026-07-23T17:52:24.771265 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 220, in <lambda>
+    bottom.addWidget(self.retail_bill_discount_input); bottom.addStretch(); thermal = QPushButton("Checkout & Thermal Print"); thermal.setObjectName("checkout"); thermal.clicked.connect(lambda: self.checkout("thermal"))
+                                                                                                                                                                                                  ~~~~~~~~~~~~~^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 415, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 473, in print_invoice
+    self.hw_manager.print_thermal_receipt(html_template)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\hardware_manager.py", line 72, in print_thermal_receipt
+    printer.setPageMargins(QMarginsF(2, 2, 2, 2), QPageSize.Unit.Millimeter)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: 'PySide6.QtGui.QPagedPaintDevice.setPageMargins' called with wrong argument types:
+  PySide6.QtGui.QPagedPaintDevice.setPageMargins(QMarginsF, Unit)
+Supported signatures:
+  PySide6.QtGui.QPagedPaintDevice.setPageMargins(margins: PySide6.QtCore.QMarginsF | PySide6.QtCore.QMargins, /, units: PySide6.QtGui.QPageLayout.Unit = Instance(QPageLayout.Millimeter))
+
+==================================================
+--- CRASH LOG: 2026-07-23T21:10:05.683223 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 221, in <lambda>
+    a5 = QPushButton("Checkout & A5 Print"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5")); bottom.addWidget(thermal); bottom.addWidget(a5)
+                                                                                                      ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 415, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 514, in print_invoice
+    self.hw_manager.print_report(html_template, title=f"Invoice_{invoice}")
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\hardware_manager.py", line 84, in print_report
+    printer.setPageMargins(QMarginsF(8, 8, 8, 8), QPageSize.Unit.Millimeter)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: 'PySide6.QtGui.QPagedPaintDevice.setPageMargins' called with wrong argument types:
+  PySide6.QtGui.QPagedPaintDevice.setPageMargins(QMarginsF, Unit)
+Supported signatures:
+  PySide6.QtGui.QPagedPaintDevice.setPageMargins(margins: PySide6.QtCore.QMarginsF | PySide6.QtCore.QMargins, /, units: PySide6.QtGui.QPageLayout.Unit = Instance(QPageLayout.Millimeter))
+
+==================================================
+--- CRASH LOG: 2026-07-23T22:02:46.046353 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 224, in <lambda>
+    a5 = QPushButton("Checkout & A5 Print"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5")); bottom.addWidget(thermal); bottom.addWidget(a5)
+                                                                                                      ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 453, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 552, in print_invoice
+    self.hw_manager.print_report(html_template, title=f"Invoice_{invoice}")
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\hardware_manager.py", line 84, in print_report
+    printer.setPageMargins(QMarginsF(8, 8, 8, 8), QPageSize.Unit.Millimeter)
+    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: 'PySide6.QtGui.QPagedPaintDevice.setPageMargins' called with wrong argument types:
+  PySide6.QtGui.QPagedPaintDevice.setPageMargins(QMarginsF, Unit)
+Supported signatures:
+  PySide6.QtGui.QPagedPaintDevice.setPageMargins(margins: PySide6.QtCore.QMarginsF | PySide6.QtCore.QMargins, /, units: PySide6.QtGui.QPageLayout.Unit = Instance(QPageLayout.Millimeter))
+
+==================================================
+--- CRASH LOG: 2026-07-24T00:35:20.753644 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 224, in <lambda>
+    thermal = QPushButton("[ Print Thermal Receipt ]"); thermal.setObjectName("checkout"); thermal.clicked.connect(lambda: self.checkout("thermal"))
+                                                                                                                           ~~~~~~~~~~~~~^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 453, in checkout
+    self.hw_manager.open_cash_drawer()
+    ^^^^^^^^^^^^^^^
+AttributeError: 'SalesWindow' object has no attribute 'hw_manager'
+
+==================================================
+--- CRASH LOG: 2026-07-24T00:35:36.461615 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 225, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 453, in checkout
+    self.hw_manager.open_cash_drawer()
+    ^^^^^^^^^^^^^^^
+AttributeError: 'SalesWindow' object has no attribute 'hw_manager'
+
+==================================================
+--- CRASH LOG: 2026-07-24T10:13:56.638137 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 225, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 453, in checkout
+    self.hw_manager.open_cash_drawer()
+    ^^^^^^^^^^^^^^^
+AttributeError: 'SalesWindow' object has no attribute 'hw_manager'
+
+==================================================
+--- CRASH LOG: 2026-07-24T10:14:03.766794 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 225, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 453, in checkout
+    self.hw_manager.open_cash_drawer()
+    ^^^^^^^^^^^^^^^
+AttributeError: 'SalesWindow' object has no attribute 'hw_manager'
+
+==================================================
+--- CRASH LOG: 2026-07-24T10:44:45.468830 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 225, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 453, in checkout
+    self.hw_manager.open_cash_drawer()
+    ^^^^^^^^^^^^^^^
+AttributeError: 'SalesWindow' object has no attribute 'hw_manager'
+
+==================================================
+--- CRASH LOG: 2026-07-24T12:25:10.649958 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 224, in <lambda>
+    thermal = QPushButton("[ Print Thermal Receipt ]"); thermal.setObjectName("checkout"); thermal.clicked.connect(lambda: self.checkout("thermal"))
+                                                                                                                           ~~~~~~~~~~~~~^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 453, in checkout
+    self.hw_manager.open_cash_drawer()
+    ^^^^^^^^^^^^^^^
+AttributeError: 'SalesWindow' object has no attribute 'hw_manager'
+
+==================================================
+--- MODULE LOAD FAILED: 2026-07-29T12:10:33.058198 ---
+Module: db_config
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 508, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\db_config_window.py", line 30, in __init__
+    self.update_db_stats()
+    ~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\db_config_window.py", line 150, in update_db_stats
+    if not self.DB_FILE.exists():
+           ^^^^^^^^^^^^^^^^^^^
+AttributeError: 'str' object has no attribute 'exists'
+---------------------------------------------------
+
+--- CRASH LOG: 2026-07-29T12:46:21.726711 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\main.py", line 112, in <module>
+    main()
+    ~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\main.py", line 101, in main
+    app.setWindowIcon(QIcon(get_resource_path("app_logo.ico")))
+                      ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: 'PySide6.QtGui.QIcon.__init__' called with wrong argument types:
+  PySide6.QtGui.QIcon.__init__(WindowsPath)
+Supported signatures:
+  PySide6.QtGui.QIcon.__init__()
+  PySide6.QtGui.QIcon.__init__(other: PySide6.QtGui.QIcon, /)
+  PySide6.QtGui.QIcon.__init__(engine: PySide6.QtGui.QIconEngine, /)
+  PySide6.QtGui.QIcon.__init__(fileName: str, /)
+  PySide6.QtGui.QIcon.__init__(pixmap: PySide6.QtGui.QPixmap | PySide6.QtGui.QImage, /)
+
+==================================================
+--- CRASH LOG: 2026-07-29T13:17:47.573108 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\main.py", line 79, in show_main_window
+    self.main_window = MainWindow(user_info)
+                       ~~~~~~~~~~^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 656, in __init__
+    dashboard = MainDashboardView(user_info)
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 54, in __init__
+    QFontDatabase.addApplicationFont(get_resource_path("assets/fonts/Oswald-Regular.ttf"))
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: 'PySide6.QtGui.QFontDatabase.addApplicationFont' called with wrong argument types:
+  PySide6.QtGui.QFontDatabase.addApplicationFont(WindowsPath)
+Supported signatures:
+  PySide6.QtGui.QFontDatabase.addApplicationFont(fileName: str, /)
+
+==================================================
+--- CRASH LOG: 2026-07-30T17:56:24.500888 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 243, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 490, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 563, in print_invoice
+    success, msg = print_a5_invoice(sale_data, printer_name="HP LaserJet 1018")
+                   ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\a5_invoice_printer.py", line 261, in print_a5_invoice
+    printer.setPageSize(QPrinter.PageSize.A5)
+                        ^^^^^^^^^^^^^^^^^
+AttributeError: type object 'PySide6.QtPrintSupport.QPrinter' has no attribute 'PageSize'. Did you mean: 'setPageSize'?
+
+==================================================
+--- CRASH LOG: 2026-07-30T18:00:09.214286 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 243, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 490, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 563, in print_invoice
+    success, msg = print_a5_invoice(sale_data, printer_name="HP LaserJet 1018")
+                   ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\a5_invoice_printer.py", line 261, in print_a5_invoice
+    printer.setPageSize(QPrinter.PageSize.A5)
+                        ^^^^^^^^^^^^^^^^^
+AttributeError: type object 'PySide6.QtPrintSupport.QPrinter' has no attribute 'PageSize'. Did you mean: 'setPageSize'?
+
+==================================================
+--- CRASH LOG: 2026-07-30T18:00:59.340060 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 243, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 490, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 563, in print_invoice
+    success, msg = print_a5_invoice(sale_data, printer_name="HP LaserJet 1018")
+                   ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\a5_invoice_printer.py", line 261, in print_a5_invoice
+    printer.setPageSize(QPrinter.PageSize.A5)
+                        ^^^^^^^^^^^^^^^^^
+AttributeError: type object 'PySide6.QtPrintSupport.QPrinter' has no attribute 'PageSize'. Did you mean: 'setPageSize'?
+
+==================================================
+--- CRASH LOG: 2026-07-30T18:05:04.903418 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 243, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 490, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 563, in print_invoice
+    success, msg = print_a5_invoice(sale_data, printer_name="HP LaserJet 1018")
+                   ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\a5_invoice_printer.py", line 260, in print_a5_invoice
+    printer.setPageSize(QPrinter.A5)
+                        ^^^^^^^^^^^
+AttributeError: type object 'PySide6.QtPrintSupport.QPrinter' has no attribute 'A5'
+
+==================================================
+--- CRASH LOG: 2026-07-30T20:31:44.462505 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 243, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 490, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 563, in print_invoice
+    success, msg = print_a5_invoice(sale_data, printer_name="HP LaserJet 1018")
+                   ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\a5_invoice_printer.py", line 262, in print_a5_invoice
+    printer.setPageOrientation(QPrinter.Portrait)
+                               ^^^^^^^^^^^^^^^^^
+AttributeError: type object 'PySide6.QtPrintSupport.QPrinter' has no attribute 'Portrait'
+
+==================================================
+--- CRASH LOG: 2026-07-30T20:33:15.342383 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 243, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 490, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 563, in print_invoice
+    success, msg = print_a5_invoice(sale_data, printer_name="HP LaserJet 1018")
+                   ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\a5_invoice_printer.py", line 262, in print_a5_invoice
+    printer.setPageOrientation(QPageSize.Portrait)
+                               ^^^^^^^^^^^^^^^^^^
+AttributeError: type object 'PySide6.QtGui.QPageSize' has no attribute 'Portrait'
+
+==================================================
+--- CRASH LOG: 2026-07-30T20:34:38.505317 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 243, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 490, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 563, in print_invoice
+    success, msg = print_a5_invoice(sale_data, printer_name="HP LaserJet 1018")
+                   ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\a5_invoice_printer.py", line 263, in print_a5_invoice
+    printer.setPageOrientation(QPagedPaintDevice.Orientation.Portrait)
+                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: type object 'PySide6.QtGui.QPagedPaintDevice' has no attribute 'Orientation'
+
+==================================================
+--- CRASH LOG: 2026-07-30T23:01:22.078462 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 243, in <lambda>
+    a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5"));
+                                                                                                       ~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 490, in checkout
+    self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 563, in print_invoice
+    success, msg = print_a5_invoice(sale_data, printer_name="HP LaserJet 1018")
+                   ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\a5_invoice_printer.py", line 323, in print_a5_invoice
+    page_rect = printer.pageLayout().paintRect(QPrinter.Unit.Point)
+TypeError: 'PySide6.QtGui.QPageLayout.paintRect' called with wrong argument types:
+  PySide6.QtGui.QPageLayout.paintRect(Unit)
+Supported signatures:
+  PySide6.QtGui.QPageLayout.paintRect()
+  PySide6.QtGui.QPageLayout.paintRect(units: PySide6.QtGui.QPageLayout.Unit, /)
+
+==================================================
+--- CRASH LOG: 2026-07-30T23:09:54.962050 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 100, in eventFilter
+    def eventFilter(self, obj, event):
+    
+KeyboardInterrupt
+
+==================================================
+--- CRASH LOG: 2026-08-01T21:59:58.834149 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 222, in search_invoice
+    self._load_invoice_items(invoice['id'])
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 254, in _load_invoice_items
+    return_qty_widget.setData(Qt.ItemDataRole.UserRole, item)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'PySide6.QtWidgets.QSpinBox' object has no attribute 'setData'
+
+==================================================
+--- CRASH LOG: 2026-08-01T22:02:39.807977 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 222, in search_invoice
+    self._load_invoice_items(invoice['id'])
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 254, in _load_invoice_items
+    return_qty_widget.setData(Qt.ItemDataRole.UserRole, item)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'PySide6.QtWidgets.QSpinBox' object has no attribute 'setData'
+
+==================================================
+--- MODULE LOAD FAILED: 2026-08-01T22:33:44.121133 ---
+Module: stock_manager
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 508, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 28, in __init__
+    self._ensure_schema()
+    ~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 81, in _ensure_schema
+    self.connection.execute("ALTER TABLE syllabus_bundles ADD COLUMN barcode TEXT UNIQUE")
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+sqlite3.OperationalError: Cannot add a UNIQUE column
+---------------------------------------------------
+
+--- MODULE LOAD FAILED: 2026-08-01T22:33:50.052688 ---
+Module: stock_manager
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 508, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 28, in __init__
+    self._ensure_schema()
+    ~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 81, in _ensure_schema
+    self.connection.execute("ALTER TABLE syllabus_bundles ADD COLUMN barcode TEXT UNIQUE")
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+sqlite3.OperationalError: Cannot add a UNIQUE column
+---------------------------------------------------
+
+--- MODULE LOAD FAILED: 2026-08-01T22:33:56.256433 ---
+Module: stock_manager
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 508, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 28, in __init__
+    self._ensure_schema()
+    ~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 81, in _ensure_schema
+    self.connection.execute("ALTER TABLE syllabus_bundles ADD COLUMN barcode TEXT UNIQUE")
+    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+sqlite3.OperationalError: Cannot add a UNIQUE column
+---------------------------------------------------
+
+--- CRASH LOG: 2026-08-01T22:53:12.433080 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 222, in search_invoice
+    self._load_invoice_items(invoice['id'])
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 254, in _load_invoice_items
+    return_qty_widget.setData(Qt.ItemDataRole.UserRole, item)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'PySide6.QtWidgets.QSpinBox' object has no attribute 'setData'
+
+==================================================
+--- CRASH LOG: 2026-08-01T23:13:15.426688 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\customer_window.py", line 444, in _on_ledger_row_double_clicked
+    dialog = InvoiceDetailDialog(self, invoice_no, invoice_payload, self.connection.execute("SELECT * FROM customers WHERE id=?", (self.selected_customer_id,)).fetchone())
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\customer_window.py", line 122, in __init__
+    self._refresh_tables()
+    ~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\customer_window.py", line 129, in _refresh_tables
+    item.get('item_name') or item.get('name') or 'Item',
+    ^^^^^^^^
+AttributeError: 'sqlite3.Row' object has no attribute 'get'
+
+==================================================
+--- CRASH LOG: 2026-08-01T23:13:19.581123 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\customer_window.py", line 444, in _on_ledger_row_double_clicked
+    dialog = InvoiceDetailDialog(self, invoice_no, invoice_payload, self.connection.execute("SELECT * FROM customers WHERE id=?", (self.selected_customer_id,)).fetchone())
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\customer_window.py", line 122, in __init__
+    self._refresh_tables()
+    ~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\customer_window.py", line 129, in _refresh_tables
+    item.get('item_name') or item.get('name') or 'Item',
+    ^^^^^^^^
+AttributeError: 'sqlite3.Row' object has no attribute 'get'
+
+==================================================
+--- CRASH LOG: 2026-08-02T13:25:01.811771 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 222, in search_invoice
+    self._load_invoice_items(invoice['id'])
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 254, in _load_invoice_items
+    return_qty_widget.setData(Qt.ItemDataRole.UserRole, item)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'PySide6.QtWidgets.QSpinBox' object has no attribute 'setData'
+
+==================================================
+--- CRASH LOG: 2026-08-02T13:27:15.084528 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 222, in search_invoice
+    self._load_invoice_items(invoice['id'])
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 254, in _load_invoice_items
+    return_qty_widget.setData(Qt.ItemDataRole.UserRole, item)
+    ^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'PySide6.QtWidgets.QSpinBox' object has no attribute 'setData'
+
+==================================================
+--- CRASH LOG: 2026-08-02T13:47:02.956928 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 74, in eventFilter
+    self.commitData(editor)
+    ~~~~~~~~~~~~~~~^^^^^^^^
+TypeError: native Qt signal instance 'commitData' is not callable
+
+==================================================
+--- CRASH LOG: 2026-08-02T17:32:43.786021 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\auto_select_inputs.py", line 11, in eventFilter
+    def eventFilter(self, watched, event):
+    
+KeyboardInterrupt
+
+==================================================
+--- MODULE LOAD FAILED: 2026-08-06T20:45:22.026438 ---
+Module: sales_counter
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 515, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 543, in <lambda>
+    def open_sales_counter(self): return self._launch_fresh("sales_counter", lambda: SalesWindow(user_info=self.user_info), maximized=True)
+                                                                                     ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 137, in __init__
+    self._build_ui()
+    ~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 300, in _build_ui
+    self._customer_type_changed()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 556, in _customer_type_changed
+    self.paid_amount_input.setVisible(is_khata)
+    ^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'SalesWindow' object has no attribute 'paid_amount_input'
+---------------------------------------------------
+
+--- MODULE LOAD FAILED: 2026-08-06T22:39:04.786786 ---
+Module: returns_history
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 515, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 545, in <lambda>
+    def open_returns_history(self): return self._launch_fresh("returns_history", lambda: ReturnsHistoryWindow(user_info=self.user_info))
+                                                                                         ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 36, in __init__
+    self._build_ui()
+    ~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 144, in _build_ui
+    search_button = QPushButton("Search"); search_button.clicked.connect(self.search_invoice)
+                                                                         ^^^^^^^^^^^^^^^^^^^
+AttributeError: 'ReturnsHistoryWindow' object has no attribute 'search_invoice'
+---------------------------------------------------
+
+--- CRASH LOG: 2026-08-06T22:48:31.768670 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 446, in _print_selected_invoice_copy
+    'gross': float(sale.get('gross_total') or sale.get('net_total') or 0),
+                   ^^^^^^^^
+AttributeError: 'sqlite3.Row' object has no attribute 'get'
+
+==================================================
+--- MODULE LOAD FAILED: 2026-08-07T21:54:26.956228 ---
+Module: reports
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 515, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\reports_window.py", line 34, in __init__
+    self._connect_signals()
+    ~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\reports_window.py", line 242, in _connect_signals
+    self.today_button.clicked.connect(self._filter_today)
+                                      ^^^^^^^^^^^^^^^^^^
+AttributeError: 'ReportsWindow' object has no attribute '_filter_today'. Did you mean: '_filter_month'?
+---------------------------------------------------
+
+--- MODULE LOAD FAILED: 2026-08-07T22:12:34.834341 ---
+Module: reports
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 515, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\reports_window.py", line 34, in __init__
+    self._connect_signals()
+    ~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\reports_window.py", line 243, in _connect_signals
+    self.today_button.clicked.connect(self._filter_today)
+                                      ^^^^^^^^^^^^^^^^^^
+AttributeError: 'ReportsWindow' object has no attribute '_filter_today'. Did you mean: '_filter_month'?
+---------------------------------------------------
+
+--- CRASH LOG: 2026-08-07T22:25:10.351113 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 340, in <lambda>
+    action_button.clicked.connect(lambda checked=False, selected_id=sale_id: self._open_recent_sale_dialog(selected_id))
+                                                                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\returns_history_window.py", line 359, in _open_recent_sale_dialog
+    dialog = QDialog(self)
+             ^^^^^^^
+NameError: name 'QDialog' is not defined
+
+==================================================
+--- CRASH LOG: 2026-08-08T17:09:31.137412 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\inventory_window.py", line 120, in keyPressEvent
+    if current is not None and self.state() != QAbstractItemView.EditState:
+                                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: type object 'PySide6.QtWidgets.QAbstractItemView' has no attribute 'EditState'. Did you mean: 'setState'?
+
+==================================================
+--- CRASH LOG: 2026-08-08T17:26:32.099922 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 662, in recalculate_row
+    if self._is_stationery_row(row):
+       ~~~~~~~~~~~~~~~~~~~~~~~^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\sales_window.py", line 393, in _is_stationery_row
+    product = self.connection.execute("SELECT category FROM products WHERE id=?", (product_id,)).fetchone()
+              ^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'execute'
+
+==================================================
+--- MODULE LOAD FAILED: 2026-08-09T21:56:34.419178 ---
+Module: barcode_generator
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 515, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 550, in <lambda>
+    def open_barcode_generator(self): return self._launch_fresh("barcode_generator", lambda: BarcodeGeneratorDialog(self))
+                                                                                             ~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 245, in __init__
+    self.load_barcode_settings()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 533, in load_barcode_settings
+    self.spin_barcode_font.setValue(int(self.settings.value('barcode_font_size', 9)))
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: libshiboken: Internal C++ object (PySide6.QtWidgets.QSpinBox) already deleted.
+---------------------------------------------------
+
+--- MODULE LOAD FAILED: 2026-08-09T21:59:26.151672 ---
+Module: barcode_generator
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 515, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 550, in <lambda>
+    def open_barcode_generator(self): return self._launch_fresh("barcode_generator", lambda: BarcodeGeneratorDialog(self))
+                                                                                             ~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 245, in __init__
+    self.load_barcode_settings()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 533, in load_barcode_settings
+    self.spin_barcode_font.setValue(int(self.settings.value('barcode_font_size', 9)))
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: libshiboken: Internal C++ object (PySide6.QtWidgets.QSpinBox) already deleted.
+---------------------------------------------------
+
+--- MODULE LOAD FAILED: 2026-08-09T22:02:16.009889 ---
+Module: barcode_generator
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 515, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 550, in <lambda>
+    def open_barcode_generator(self): return self._launch_fresh("barcode_generator", lambda: BarcodeGeneratorDialog(self))
+                                                                                             ~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 245, in __init__
+    self.load_barcode_settings()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 533, in load_barcode_settings
+    self.spin_barcode_font.setValue(int(self.settings.value('barcode_font_size', 9)))
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: libshiboken: Internal C++ object (PySide6.QtWidgets.QSpinBox) already deleted.
+---------------------------------------------------
+
+--- MODULE LOAD FAILED: 2026-08-09T22:16:05.735885 ---
+Module: barcode_generator
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 515, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 550, in <lambda>
+    def open_barcode_generator(self): return self._launch_fresh("barcode_generator", lambda: BarcodeGeneratorDialog(self))
+                                                                                             ~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 246, in __init__
+    QTimer.singleShot(0, self._deferred_load_barcode_settings)
+    ^^^^^^
+NameError: name 'QTimer' is not defined
+---------------------------------------------------
+
+--- MODULE LOAD FAILED: 2026-08-09T22:19:58.374407 ---
+Module: barcode_generator
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 523, in _launch_fresh
+    window.show()
+    ~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\auto_select_inputs.py", line 12, in eventFilter
+    if event.type() == QEvent.Type.FocusIn:
+       ~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\auto_select_inputs.py", line 12, in eventFilter
+    if event.type() == QEvent.Type.FocusIn:
+       ~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\auto_select_inputs.py", line 12, in eventFilter
+    if event.type() == QEvent.Type.FocusIn:
+       ~~~~~~~~~~^^
+  [Previous line repeated 3 more times]
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 256, in showEvent
+    self._deferred_load_barcode_settings()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 262, in _deferred_load_barcode_settings
+    self.load_barcode_settings()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 579, in load_barcode_settings
+    self.sticker_preview.update_property('barcode_font_size', self.spin_barcode_font.value())
+                                                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+RuntimeError: Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QDialog::showEvent(): libshiboken: Internal C++ object (PySide6.QtWidgets.QSpinBox) already deleted.
+---------------------------------------------------
+
+--- MODULE LOAD FAILED: 2026-08-09T22:21:26.244580 ---
+Module: barcode_generator
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\main_window.py", line 523, in _launch_fresh
+    window.show()
+    ~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\auto_select_inputs.py", line 12, in eventFilter
+    if event.type() == QEvent.Type.FocusIn:
+       ~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\auto_select_inputs.py", line 12, in eventFilter
+    if event.type() == QEvent.Type.FocusIn:
+       ~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\auto_select_inputs.py", line 12, in eventFilter
+    if event.type() == QEvent.Type.FocusIn:
+       ~~~~~~~~~~^^
+  [Previous line repeated 3 more times]
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 256, in showEvent
+    self._deferred_load_barcode_settings()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 262, in _deferred_load_barcode_settings
+    self.load_barcode_settings()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\barcode_generator_dialog.py", line 579, in load_barcode_settings
+    self.sticker_preview.update_property('barcode_font_size', self.spin_barcode_font.value())
+                                                              ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+RuntimeError: Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QDialog::showEvent(): libshiboken: Internal C++ object (PySide6.QtWidgets.QSpinBox) already deleted.
+---------------------------------------------------
+
+--- CRASH LOG: 2026-08-12T21:24:14.600700 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\returns_history_window.py", line 589, in add_inventory_row
+    refresh_products()
+    ~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\returns_history_window.py", line 586, in refresh_products
+    product_table.setItem(idx, 0).setData(Qt.ItemDataRole.UserRole, row['id'])
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^
+TypeError: setItem expected 3 arguments, got 2
+
+==================================================
+--- MODULE LOAD FAILED: 2026-08-12T22:23:51.251534 ---
+Module: sales_counter
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\main_window.py", line 515, in _launch_fresh
+    window = factory()
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\main_window.py", line 543, in <lambda>
+    def open_sales_counter(self): return self._launch_fresh("sales_counter", lambda: SalesWindow(user_info=self.user_info), maximized=True)
+                                                                                     ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\sales_window.py", line 166, in __init__
+    self._build_ui()
+    ~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\sales_window.py", line 377, in _build_ui
+    btn_hold = QPushButton("⏸ Hold Bill (F6)"); btn_hold.clicked.connect(self.hold_bill); btn_hold.setMaximumWidth(140)
+                                                                         ^^^^^^^^^^^^^^
+AttributeError: 'SalesWindow' object has no attribute 'hold_bill'
+---------------------------------------------------
+
+--- CRASH LOG: 2026-08-12T23:27:59.513058 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\returns_history_window.py", line 334, in <lambda>
+    view_button.clicked.connect(lambda checked=False, selected_id=sale_id: self._open_recent_sale_dialog(selected_id))
+                                                                           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\returns_history_window.py", line 411, in _open_recent_sale_dialog
+    discount_pct = float(item.get('discount_percent') or 0.0)
+                         ^^^^^^^^
+AttributeError: 'sqlite3.Row' object has no attribute 'get'
+
+==================================================
+--- CRASH LOG: 2026-08-12T23:28:08.892150 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\returns_history_window.py", line 336, in <lambda>
+    edit_button.clicked.connect(lambda checked=False, selected_id=sale_id: self._open_edit_invoice_dialog(selected_id))
+                                                                           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\returns_history_window.py", line 524, in _open_edit_invoice_dialog
+    'discount_percent': float(item.get('discount_percent') or 0.0),
+                              ^^^^^^^^
+AttributeError: 'sqlite3.Row' object has no attribute 'get'
+
+==================================================
+--- CRASH LOG: 2026-08-12T23:42:29.501718 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\returns_history_window.py", line 334, in <lambda>
+    view_button.clicked.connect(lambda checked=False, selected_id=sale_id: self._open_recent_sale_dialog(selected_id))
+                                                                           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\returns_history_window.py", line 411, in _open_recent_sale_dialog
+    discount_pct = float(item.get('discount_percent') or 0.0)
+                         ^^^^^^^^
+AttributeError: 'sqlite3.Row' object has no attribute 'get'
+
+==================================================
+--- CRASH LOG: 2026-08-12T23:56:34.957086 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\returns_history_window.py", line 592, in add_inventory_row
+    refresh_products()
+    ~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS Updated V.2\views\returns_history_window.py", line 589, in refresh_products
+    product_table.setItem(idx, 0).setData(Qt.ItemDataRole.UserRole, row['id'])
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^
+TypeError: setItem expected 3 arguments, got 2
+
+==================================================
+--- CRASH LOG: 2026-08-14T00:31:24.073547 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\dahua_camera_widget.py", line 411, in on_grid_view
+    self._connect_grid_cameras()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\dahua_camera_widget.py", line 483, in _connect_grid_cameras
+    self._show_info("⚠ Camera not configured. Click ⚙ Settings.")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\dahua_camera_widget.py", line 421, in _show_info
+    self.overlay_label.setText(text)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+RuntimeError: libshiboken: Internal C++ object (PySide6.QtWidgets.QLabel) already deleted.
+
+==================================================
+--- CRASH LOG: 2026-08-14T00:31:43.089358 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\dahua_camera_widget.py", line 402, in on_fullscreen_toggle
+    self.showFullScreen()
+    ~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\auto_select_inputs.py", line 31, in eventFilter
+    if event.type() == QEvent.Type.FocusIn:
+       ~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\auto_select_inputs.py", line 31, in eventFilter
+    if event.type() == QEvent.Type.FocusIn:
+       ~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\utils\auto_select_inputs.py", line 31, in eventFilter
+    if event.type() == QEvent.Type.FocusIn:
+       ~~~~~~~~~~^^
+  [Previous line repeated 17 more times]
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\dahua_camera_widget.py", line 560, in resizeEvent
+    if self.overlay_label.isVisible():
+       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+RuntimeError: Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QObject::eventFilter(): Error calling Python override of QWidget::resizeEvent(): libshiboken: Internal C++ object (PySide6.QtWidgets.QLabel) already deleted.
+
+==================================================
+--- CRASH LOG: 2026-08-14T00:31:47.079288 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\dahua_camera_widget.py", line 417, in on_single_view
+    self._setup_single_view()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\dahua_camera_widget.py", line 476, in _setup_single_view
+    self.video_label.setStyleSheet("background: black; color: #00D2FF; font-weight: bold; font-size: 14px;")
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: libshiboken: Internal C++ object (PySide6.QtWidgets.QLabel) already deleted.
+
+==================================================
+--- CRASH LOG: 2026-08-15T14:36:49.019028 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\dahua_camera_widget.py", line 411, in on_grid_view
+    self._connect_grid_cameras()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\dahua_camera_widget.py", line 483, in _connect_grid_cameras
+    self._show_info("⚠ Camera not configured. Click ⚙ Settings.")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\dahua_camera_widget.py", line 421, in _show_info
+    self.overlay_label.setText(text)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+RuntimeError: libshiboken: Internal C++ object (PySide6.QtWidgets.QLabel) already deleted.
+
+==================================================
+--- CRASH LOG: 2026-08-16T00:18:48.777234 ---
+Traceback (most recent call last):
+  File "C:\Users\HamidZafar\OneDrive\Desktop\SuperPOS\views\dahua_camera_widget.py", line 382, in on_disconnect
+    self.overlay_label.hide()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+RuntimeError: libshiboken: Internal C++ object (PySide6.QtWidgets.QLabel) already deleted.
+
+==================================================

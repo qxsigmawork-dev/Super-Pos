@@ -1,0 +1,511 @@
+"""
+Thermal Receipt Printer for 80mm Thermal Paper (SuperPOS).
+
+This module generates and prints thermal receipts formatted for standard 80mm
+thermal paper rolls. It handles dynamic calculation of totals, proper margin
+configuration, and clean HTML/CSS structure for thermal printing.
+"""
+import html
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+from utils.db_path_resolver import get_resource_path
+from utils.payment_breakdown import resolve_payment_breakdown
+
+try:
+    from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
+    from PySide6.QtGui import QTextDocument, QPageSize, QPageLayout, QPainter
+    from PySide6.QtCore import QSizeF, QMarginsF, QRectF
+except ImportError:
+    from PyQt6.QtPrintSupport import QPrinter, QPrinterInfo
+    from PyQt6.QtGui import QTextDocument, QPageSize, QPageLayout, QPainter
+    from PyQt6.QtCore import QSizeF, QMarginsF, QRectF
+
+
+def _safe_shop_info(sale_data: dict[str, Any]) -> dict[str, str]:
+    """Extract the shop_info block from sale_data with safe empty-string fallbacks.
+
+    This keeps the receipt free of stale hardcoded shop text: every field is
+    read from the dynamic shop metadata (System Settings -> Shop Metadata &
+    Terms) supplied by the caller, falling back to "" if missing or None.
+    """
+    shop_info = sale_data.get("shop_info") or {}
+    if not isinstance(shop_info, dict):
+        shop_info = {}
+    return {
+        "business_name": str(shop_info.get("business_name") or ""),
+        "branch_location": str(shop_info.get("branch_location") or ""),
+        "shop_address": str(shop_info.get("shop_address") or ""),
+        "contact": str(shop_info.get("contact") or ""),
+        "receipt_header_notes": str(shop_info.get("receipt_header_notes") or ""),
+        "receipt_footer_notes": str(shop_info.get("receipt_footer_notes") or ""),
+    }
+
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """Convert a value to float, tolerating None/blank/garbage input."""
+    try:
+        if value is None or value == "":
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _get_active_printer_names() -> list[str]:
+    """Return printer names that are currently available and not marked offline."""
+    names: list[str] = []
+    try:
+        for printer_info in QPrinterInfo.availablePrinters():
+            name = (printer_info.printerName() or "").strip()
+            if not name:
+                continue
+            state_value = getattr(printer_info, "state", None)
+            if callable(state_value):
+                state = state_value()
+            else:
+                state = state_value
+            if state is not None:
+                normalized = str(state).lower()
+                if "offline" in normalized or "error" in normalized or "not available" in normalized:
+                    continue
+            names.append(name)
+    except Exception:
+        names = [name for name in QPrinterInfo.availablePrinterNames() if name]
+    return names
+
+
+def _resolve_printer_name(printer_type: str, fallback: str = "") -> str:
+    """Return the configured printer name for thermal or A5 output.
+
+    The actual UI stores these names in config.json, and the print code must use
+    that configured value rather than a hard-coded name that can point at the
+    wrong printer (for example, sending thermal documents to the default A5
+    printer when the selected thermal printer is offline or absent).
+    """
+    config_path = Path(get_resource_path("config.json"))
+    defaults = {
+        "thermal_printer": "A6S",
+        "a5_printer": "HP LaserJet 1018",
+    }
+
+    settings: dict[str, Any] = {}
+    try:
+        if config_path.exists():
+            with config_path.open("r", encoding="utf-8") as stream:
+                loaded = json.load(stream)
+                if isinstance(loaded, dict):
+                    settings = loaded
+    except (OSError, TypeError, ValueError):
+        settings = {}
+
+    merged = {**defaults, **settings}
+    legacy_key = f"{printer_type}_printer_name"
+    key = f"{printer_type}_printer"
+    configured = str(merged.get(key) or merged.get(legacy_key) or fallback or defaults.get(key, "")).strip()
+    if configured:
+        return configured
+    return fallback or defaults.get(key, "")
+
+
+def _resolve_receipt_item(item: dict[str, Any]) -> dict[str, Any]:
+    """Normalize receipt line-item pricing for category-specific rules."""
+    category = str(item.get("category") or "").strip().lower()
+    quantity = _safe_float(item.get("qty", item.get("quantity", 1)), 1.0)
+    retail_price = _safe_float(item.get("price", item.get("unit_price", 0.0)))
+    wholesale_price = _safe_float(item.get("wholesale_price", item.get("wholesale", 0.0)))
+
+    if category == "stationery":
+        effective_price = wholesale_price if wholesale_price > 0 else retail_price
+        item_total = quantity * effective_price
+        return {
+            "name": item.get("name", "Unknown Item"),
+            "qty": quantity,
+            "price": effective_price,
+            "total": item_total,
+            "discount_percent": 0.0,
+        }
+
+    discount_percent = _safe_float(item.get("discount_percent", item.get("disc_pct", 0.0)))
+    item_total = _safe_float(item.get("total", quantity * retail_price * (1 - discount_percent / 100)))
+    return {
+        "name": item.get("name", "Unknown Item"),
+        "qty": quantity,
+        "price": retail_price,
+        "total": item_total,
+        "discount_percent": discount_percent,
+    }
+
+
+def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
+    """
+    Generate a clean, 80mm-width thermal receipt HTML document.
+
+    Args:
+        sale_data: Dictionary containing sale details:
+            - invoice_no: Invoice number
+            - customer / customer_name: Customer name
+            - date: Pre-formatted date/time string (optional)
+            - items: List of item dicts, each with 'name', 'qty' (or
+              'quantity'), 'price' and 'total'
+            - gross: Total before discount (falls back to gross_total)
+            - discount: Discount amount
+            - net: Final total after discount (falls back to net_total)
+
+    Returns:
+        Formatted HTML string ready for thermal printing.
+    """
+
+    # ========== 1. EXTRACT SHOP INFO AND CALCULATE TOTALS ==========
+    shop = _safe_shop_info(sale_data)
+    shop_name = html.escape(shop["business_name"] or "")
+    shop_branch = html.escape(shop["branch_location"] or "")
+    shop_address = html.escape(shop["shop_address"] or "")
+    shop_contact = html.escape(shop["contact"] or "")
+    receipt_header = html.escape(shop["receipt_header_notes"] or "")
+    receipt_footer = html.escape(shop["receipt_footer_notes"] or "")
+
+    invoice_no = html.escape(str(sale_data.get("invoice_no", "N/A")))
+    customer_name = html.escape(
+        str(sale_data.get("customer", sale_data.get("customer_name", "Walk-in Customer")) or "Walk-in Customer")
+    )
+    date_str = str(sale_data.get("date") or datetime.now().strftime("%d-%b-%Y %I:%M %p"))
+
+    items = sale_data.get("items", []) or []
+    discount = _safe_float(sale_data.get("discount", 0.0))
+
+    # Gross total: trust the value passed in, but recompute from items if
+    # it is missing/zero so a receipt never shows Rs 0.00 by mistake.
+    gross = _safe_float(sale_data.get("gross", sale_data.get("gross_total", 0.0)))
+    if gross <= 0 and items:
+        gross = sum(
+            _safe_float(item.get("qty", item.get("quantity", 1))) * _safe_float(item.get("price", 0))
+            for item in items
+        )
+
+    net = _safe_float(sale_data.get("net", sale_data.get("net_total", 0.0)))
+    if net <= 0:
+        net = gross - discount
+
+    payment_summary = resolve_payment_breakdown(
+        net,
+        sale_data.get("paid_amount"),
+        sale_data.get("credit_amount"),
+    )
+    paid_amount = _safe_float(payment_summary.get("paid_amount", 0.0))
+    credit_amount = _safe_float(payment_summary.get("credit_amount", 0.0))
+    payment_status = str(payment_summary.get("payment_status", "FULL CASH"))
+
+    # ========== 2. BUILD ITEMS TABLE HTML ==========
+    items_html = ""
+    if items:
+        for item in items:
+            normalized_item = _resolve_receipt_item(item)
+            item_name = html.escape(str(normalized_item.get("name", "Unknown Item"))).upper()
+            qty = _safe_float(normalized_item.get("qty", 1), 1)
+            price = _safe_float(normalized_item.get("price", 0.0))
+            item_total = _safe_float(normalized_item.get("total", qty * price))
+
+            if len(item_name) > 15:
+                item_name = item_name[:15]
+
+            items_html += f"""        <tr>
+            <td style="width:38%; text-align:left; border-right:1px solid #000; padding:3px 2px; font-weight:bold; word-break: break-all; overflow-wrap: anywhere; white-space: normal;">{item_name}</td>
+            <td style="width:14%; text-align:center; border-right:1px solid #000; padding:3px 2px; font-weight:bold;">{qty:g}</td>
+            <td style="width:24%; text-align:right; border-right:1px solid #000; padding:3px 2px; font-weight:bold;">{price:,.2f}</td>
+            <td style="width:24%; text-align:right; padding:3px 2px; font-weight:bold;">{item_total:,.2f}</td>
+        </tr>
+"""
+    else:
+        items_html = """        <tr>
+            <td colspan="4" style="text-align:center; padding:6px; color:#555; font-weight:bold;">NO ITEMS</td>
+        </tr>
+"""
+
+    # ========== 3. BUILD COMPLETE THERMAL RECEIPT HTML ==========
+    header_line = "\n".join(
+        part for part in [
+            shop_name,
+            shop_branch,
+            shop_address,
+            shop_contact,
+            receipt_header,
+        ] if part
+    )
+
+    footer_text = receipt_footer or "THANK YOU FOR SHOPPING WITH US"
+    tendered_value = max(paid_amount, 0.0)
+    balance_value = max((tendered_value - net), 0.0)
+
+    html_content = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <style>
+        @page {{
+            size: 80mm auto;
+            margin: 0;
+        }}
+        html, body {{
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            box-sizing: border-box;
+            background: #fff;
+            color: #000000;
+            font-family: 'Courier New', monospace;
+            font-weight: 900;
+            letter-spacing: 0.02em;
+        }}
+        body {{
+            line-height: 1.3;
+            font-size: 9pt;
+        }}
+        table {{
+            width: 100%;
+            border-collapse: collapse;
+            table-layout: fixed;
+            border: 1.5px solid #000;
+        }}
+        th, td {{
+            font-family: 'Courier New', monospace;
+            font-weight: 900;
+            color: #000000;
+            padding: 1px 0;
+            vertical-align: top;
+        }}
+        .header-block {{
+            text-align: center;
+            margin: 0 0 2px 0;
+        }}
+        .shop-name {{
+            font-size: 16pt;
+            font-weight: 900;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+        }}
+        .meta-line {{
+            font-size: 10pt;
+            font-weight: 900;
+        }}
+        .items-box {{
+            border: 1.5px solid #000;
+            border-collapse: collapse;
+            width: 100%;
+            table-layout: fixed;
+            margin-top: 4px;
+        }}
+        .items-box th {{
+            background: #000;
+            color: #fff;
+            font-size: 10pt;
+            font-family: 'Courier New', monospace;
+            font-weight: 900;
+            text-transform: uppercase;
+            border-right: 1px solid #000;
+            border-bottom: 2px solid #000;
+            padding: 3px 2px;
+            text-align: center;
+            white-space: nowrap;
+        }}
+        .items-box td {{
+            font-size: 10pt;
+            font-family: 'Courier New', monospace;
+            font-weight: 900;
+            border-right: 1px solid #000;
+            border-bottom: 1px solid #000;
+            padding: 3px 2px;
+            white-space: nowrap;
+        }}
+        .label {{
+            font-size: 10pt;
+            font-weight: 900;
+        }}
+        .value {{
+            font-size: 10pt;
+            text-align: right;
+            font-weight: 900;
+        }}
+        .totals {{
+            width: 100%;
+            font-size: 14pt;
+            margin-top: 3px;
+            font-weight: 900;
+        }}
+        .totals td {{
+            padding: 1px 0;
+            text-align: right;
+            white-space: nowrap;
+        }}
+        .totals td:first-child {{
+            text-align: left;
+        }}
+        .grand {{
+            border-top: 2px solid #000;
+            border-bottom: 2px solid #000;
+            font-size: 14pt;
+            text-transform: uppercase;
+            padding-top: 2px;
+            padding-bottom: 2px;
+            font-weight: 900;
+        }}
+        .footer-message {{
+            text-align: center;
+            margin-top: 4px;
+            font-size: 10pt;
+            text-transform: uppercase;
+            font-weight: 900;
+        }}
+    </style>
+</head>
+<body>
+    <div class="header-block">
+        <div class="shop-name">{shop_name}</div>
+        {f'<div class="meta-line">{shop_branch}</div>' if shop_branch else ''}
+        {f'<div class="meta-line">{shop_address}</div>' if shop_address else ''}
+        {f'<div class="meta-line">TEL: {shop_contact}</div>' if shop_contact else ''}
+        <div class="meta-line">INVOICE #: {invoice_no}</div>
+        <div class="meta-line">CUSTOMER: {customer_name}</div>
+        <div class="meta-line">DATE: {html.escape(date_str)}</div>
+    </div>
+
+    <table class="items-box" cellspacing="0" cellpadding="0">
+        <thead>
+            <tr>
+                <th style="width: 38%; text-align:left;">ITEM</th>
+                <th style="width: 14%; text-align:center;">QTY</th>
+                <th style="width: 24%; text-align:right;">PRICE</th>
+                <th style="width: 24%; text-align:right;">PKR</th>
+            </tr>
+        </thead>
+        <tbody>
+            {items_html if items_html else '<tr><td colspan="4" style="text-align:center; padding:4px 0; font-weight:bold;">NO ITEMS</td></tr>'}
+        </tbody>
+    </table>
+
+    <table class="totals" cellspacing="0" cellpadding="0">
+        <tr class="grand">
+            <td style="text-align:left;">BILL TOTAL</td>
+            <td style="text-align:right;">Rs. {net:,.2f}</td>
+        </tr>
+    </table>
+
+    <div class="footer-message">{footer_text.upper()}</div>
+</body>
+</html>
+"""
+
+    return html_content
+
+
+def print_thermal_receipt(
+    sale_data: dict[str, Any],
+    printer_name: str = "POSBANK",
+    show_dialog: bool = False
+) -> tuple[bool, str]:
+    """
+    Print a thermal receipt to the specified thermal printer.
+
+    Args:
+        sale_data: Dictionary containing sale details
+        printer_name: Name of the thermal printer (default: "POSBANK")
+        show_dialog: Show printer selection dialog (default: False)
+
+    Returns:
+        Tuple of (success: bool, message: str)
+    """
+    try:
+        saved_printer_name = (printer_name or "").strip() or _resolve_printer_name("thermal")
+        selected_thermal_printer_name = saved_printer_name
+
+        target_printer_info = None
+        for p_info in QPrinterInfo.availablePrinters():
+            candidate_name = (p_info.printerName() or "").strip()
+            if candidate_name and candidate_name.lower() == saved_printer_name.lower():
+                target_printer_info = p_info
+                selected_thermal_printer_name = candidate_name
+                break
+
+        if target_printer_info is None:
+            active_printer_names = {name.strip().lower() for name in _get_active_printer_names()}
+            if saved_printer_name.lower() not in active_printer_names:
+                alternate_name = next(
+                    (name for name in _get_active_printer_names() if name.lower() == saved_printer_name.lower()),
+                    "",
+                )
+                if alternate_name:
+                    selected_thermal_printer_name = alternate_name
+
+        print("DEBUG SALE DATA (thermal_printer):", sale_data)
+
+        # Generate HTML content
+        html_content = generate_thermal_receipt_html(sale_data)
+
+        # Use screen resolution for thermal output so the printer layout matches
+        # the printable 80mm roll width and avoids the downscale that shrinks the
+        # text into a faded unreadable block.
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+
+        # Route explicitly to the configured thermal printer hardware when available.
+        if selected_thermal_printer_name:
+            printer.setPrinterName(selected_thermal_printer_name)
+
+        page_size = QPageSize(QSizeF(82, 3276), QPageSize.Unit.Millimeter)
+        page_layout = QPageLayout(
+            page_size,
+            QPageLayout.Orientation.Portrait,
+            QMarginsF(0, 0, 0, 0),
+            QPageLayout.Unit.Millimeter,
+        )
+        printer.setPageLayout(page_layout)
+        printer.setFullPage(True)
+        printer.setPageMargins(QMarginsF(0, 0, 0, 0))
+        printer.setOutputFormat(QPrinter.OutputFormat.NativeFormat)
+
+        document = QTextDocument()
+        document.setDocumentMargin(0)
+        document.setTextWidth(270)
+        document.setHtml(html_content)
+
+        painter = QPainter(printer)
+        try:
+            document.drawContents(painter, QRectF(0, 0, 270, 3276))
+        finally:
+            painter.end()
+
+        return True, f"Thermal receipt printed successfully to {selected_thermal_printer_name}"
+
+    except Exception as e:
+        error_msg = f"Thermal receipt print error: {str(e)}"
+        return False, error_msg
+
+
+if __name__ == "__main__":
+    # Test data for standalone execution
+    test_sale_data = {
+        "invoice_no": "SS-000123",
+        "customer": "Test Customer",
+        "date": "01-Aug-2026 12:00 PM",
+        "items": [
+            {"name": "Notebook A4 (100 Pages)", "qty": 2, "price": 150.0, "total": 300.0},
+            {"name": "Ballpoint Pen (Blue) - Pack of 10", "qty": 1, "price": 75.0, "total": 75.0},
+            {"name": "Ruler 12 inch Transparent", "qty": 3, "price": 25.0, "total": 75.0},
+        ],
+        "gross": 450.0,
+        "discount": 25.0,
+        "net": 425.0,
+    }
+
+    # Generate and print HTML
+    generated_html = generate_thermal_receipt_html(test_sale_data)
+    print("Generated HTML Preview:")
+    print("=" * 80)
+    print(generated_html)
+    print("=" * 80)
+
+    # Attempt to print (will fail if printer not available)
+    success, message = print_thermal_receipt(test_sale_data, printer_name="POSBANK")
+    print(f"\nPrint Result: {message}")
