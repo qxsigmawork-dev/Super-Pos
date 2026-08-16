@@ -25,8 +25,9 @@ class SuperPOSPrinter:
     def print_html(self, html_content, printer_name=None, is_thermal=False):
         """Print HTML content to specified printer (thermal or A5)."""
         try:
-            # 1. Initialize printer with appropriate resolution
-            printer = QPrinter(QPrinter.PrinterMode.ScreenResolution if is_thermal else QPrinter.PrinterMode.HighResolution)
+            # Use the printer's native/high resolution. ScreenResolution makes
+            # device-unit geometry (such as the old 270px width) dependent on DPI.
+            printer = QPrinter(QPrinter.PrinterMode.HighResolution)
             
             # 2. Set printer name if specified
             if printer_name:
@@ -34,15 +35,12 @@ class SuperPOSPrinter:
 
             # 3. Configure page layout based on printer type
             if is_thermal:
-                # Thermal Printer: 80mm Roll with minimal margins
-                page_size = QPageSize(QSizeF(80, 297), QPageSize.Unit.Millimeter)
-                # Minimal margins: 1mm left/right, 0mm top/bottom to save paper
-                margins = QMarginsF(1, 0, 1, 0)
+                # Thermal Printer: 80mm roll. A long custom height lets the
+                # receipt use its natural length instead of being clipped.
+                page_size = QPageSize(QSizeF(80, 1000), QPageSize.Unit.Millimeter)
             else:
                 # Standard A5 Size Print Setting
                 page_size = QPageSize(QPageSize.A5)
-                # A5 margins: 5mm on all sides
-                margins = QMarginsF(5, 5, 5, 5)
 
             # 4. Apply page layout
             layout = QPageLayout(
@@ -55,18 +53,22 @@ class SuperPOSPrinter:
             printer.setFullPage(True)
             printer.setOutputFormat(QPrinter.NativeFormat)
 
-            # 5. Prepare HTML document with proper text width
+            # 5. Render using the printer's page rectangle in points. Never use
+            # printer dots/pixels as QTextDocument points: that mismatch squashes
+            # an 80mm receipt into a narrow strip on high-DPI thermal drivers.
             document = QTextDocument()
             document.setDocumentMargin(0)
-            document.setTextWidth(270)
             document.setHtml(html_content)
-
-            # 6. Paint directly onto the printer surface to avoid right-side shift
-            painter = QPainter(printer)
-            try:
-                document.drawContents(painter, QRectF(0, 0, 270, 3276))
-            finally:
-                painter.end()
+            page_rect = printer.pageRect(QPrinter.Unit.Point)
+            page_width = float(page_rect.width())
+            page_height = float(page_rect.height())
+            if is_thermal and page_width < 200:
+                page_width = 80.0 * 72.0 / 25.4
+            if is_thermal and page_height <= 0:
+                page_height = 1000.0 * 72.0 / 25.4
+            document.setPageSize(QSizeF(page_width, page_height))
+            document.setTextWidth(page_width)
+            document.print_(printer)
             logger.info(f"Document printed successfully to {printer_name or 'default printer'}")
             
         except Exception as e:

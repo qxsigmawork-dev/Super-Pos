@@ -401,9 +401,33 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
     return html_content
 
 
+def _printer_page_size_points(printer: QPrinter, fallback_width_mm: float, fallback_height_mm: float) -> QSizeF:
+    """Return the printer's full-page geometry in the same units QTextDocument uses.
+
+    QPainter/QTextDocument coordinates are points, not thermal-printer dots. Using
+    a fixed value such as 270 here makes an 80mm roll render as a narrow column on
+    drivers whose device resolution is higher than the screen resolution.
+    """
+    fallback = QSizeF(
+        fallback_width_mm * 72.0 / 25.4,
+        fallback_height_mm * 72.0 / 25.4,
+    )
+    try:
+        page_rect = printer.pageRect(QPrinter.Unit.Point)
+        width = float(page_rect.width())
+        height = float(page_rect.height())
+        # A valid 80mm page is roughly 227 points wide. Reject a mock/invalid
+        # driver geometry rather than accidentally setting a one-point document.
+        if width >= 200.0 and height > 0.0:
+            return QSizeF(width, height)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return fallback
+
+
 def print_thermal_receipt(
     sale_data: dict[str, Any],
-    printer_name: str = "POSBANK",
+    printer_name: str = "",
     show_dialog: bool = False
 ) -> tuple[bool, str]:
     """
@@ -411,7 +435,7 @@ def print_thermal_receipt(
 
     Args:
         sale_data: Dictionary containing sale details
-        printer_name: Name of the thermal printer (default: "POSBANK")
+        printer_name: Name of the thermal printer. If blank, use the configured thermal printer.
         show_dialog: Show printer selection dialog (default: False)
 
     Returns:
@@ -439,8 +463,6 @@ def print_thermal_receipt(
                 if alternate_name:
                     selected_thermal_printer_name = alternate_name
 
-        print("DEBUG SALE DATA (thermal_printer):", sale_data)
-
         # Generate HTML content
         html_content = generate_thermal_receipt_html(sale_data)
 
@@ -451,14 +473,12 @@ def print_thermal_receipt(
         if selected_thermal_printer_name:
             printer.setPrinterName(selected_thermal_printer_name)
 
-        # 80mm thermal roll with zero margins. The printer page and the document
-        # must share the same width so QTextDocument.print_() lays the receipt out
-        # across the full roll. The previous code painted a hardcoded 270-unit
-        # text width onto a HighResolution device, which squashed the receipt into
-        # a narrow, unreadable column on the left half of the paper.
+        # 80mm thermal roll with zero margins. Keep the page and document in the
+        # same coordinate system: QTextDocument uses typographic points, while a
+        # printer's device pixels depend on its DPI. A hardcoded 270 device-unit
+        # width is what caused receipts to occupy only part of the roll.
         page_width_mm = 80.0
-        page_height_mm = 3276.0
-        mm_to_point = 72.0 / 25.4
+        page_height_mm = 1000.0
 
         page_size = QPageSize(QSizeF(page_width_mm, page_height_mm), QPageSize.Unit.Millimeter)
         page_layout = QPageLayout(
@@ -475,8 +495,9 @@ def print_thermal_receipt(
         document = QTextDocument()
         document.setDocumentMargin(0)
         document.setHtml(html_content)
-        document.setPageSize(QSizeF(page_width_mm * mm_to_point, page_height_mm * mm_to_point))
-        document.setTextWidth(page_width_mm * mm_to_point)
+        page_size_points = _printer_page_size_points(printer, page_width_mm, page_height_mm)
+        document.setPageSize(page_size_points)
+        document.setTextWidth(page_size_points.width())
         document.print_(printer)
 
         return True, f"Thermal receipt printed successfully to {selected_thermal_printer_name}"
