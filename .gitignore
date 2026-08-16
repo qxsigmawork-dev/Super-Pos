@@ -1,0 +1,35 @@
+# ===================================
+# 1. Python & Virtual Environment
+# ===================================
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# ===================================
+# 2. Local Database & Logs (POS Data)
+# ===================================
+# Local database taake client/testing data GitHub par na jaye
+*.db
+*.sqlite3
+*.log
+
+# ===================================
+# 3. Executable / Build Artifacts
+# ===================================
+# Jab aap app ka .exe banayein (PyInstaller wagera)
+build/
+dist/
+*.spec
+
+# ===================================
+# 4. Code Editor & OS Junk Files
+# ===================================
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
