@@ -3,6 +3,8 @@ Advanced printing services for SuperPOS using PySide6 QPrinter.
 """
 import logging
 
+from views.thermal_printer import load_thermal_layout_settings
+
 try:
     from PySide6.QtPrintSupport import QPrinter
     from PySide6.QtGui import QTextDocument, QPageSize, QPageLayout, QPainter
@@ -35,9 +37,12 @@ class SuperPOSPrinter:
 
             # 3. Configure page layout based on printer type
             if is_thermal:
-                # Thermal Printer: 80mm roll. A long custom height lets the
-                # receipt use its natural length instead of being clipped.
-                page_size = QPageSize(QSizeF(80, 1000), QPageSize.Unit.Millimeter)
+                # Use the same physical paper width as the receipt preview. A
+                # full-page layout avoids the driver printable-rectangle being
+                # mistaken for a screen/document width.
+                thermal_layout = load_thermal_layout_settings()
+                page_width_mm = thermal_layout["thermal_paper_width_mm"]
+                page_size = QPageSize(QSizeF(page_width_mm, 1000), QPageSize.Unit.Millimeter)
             else:
                 # Standard A5 Size Print Setting
                 page_size = QPageSize(QPageSize.A5)
@@ -60,12 +65,12 @@ class SuperPOSPrinter:
             document.setDocumentMargin(0)
             document.setHtml(html_content)
             page_rect = printer.pageRect(QPrinter.Unit.Point)
-            page_width = float(page_rect.width())
-            page_height = float(page_rect.height())
-            if is_thermal and page_width < 200:
-                page_width = 80.0 * 72.0 / 25.4
-            if is_thermal and page_height <= 0:
+            if is_thermal:
+                page_width = thermal_layout["thermal_paper_width_mm"] * 72.0 / 25.4
                 page_height = 1000.0 * 72.0 / 25.4
+            else:
+                page_width = float(page_rect.width())
+                page_height = float(page_rect.height())
             document.setPageSize(QSizeF(page_width, page_height))
             document.setTextWidth(page_width)
             document.print_(printer)

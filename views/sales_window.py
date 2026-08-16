@@ -21,7 +21,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from views.a5_invoice_printer import print_a5_invoice
-from views.thermal_printer import print_thermal_receipt
+from views.thermal_printer import print_thermal_receipt, load_thermal_layout_settings
+from views.thermal_preview_dialog import ThermalReceiptPreviewDialog
 from utils.db_path_resolver import get_resource_path
 
 try:
@@ -44,7 +45,7 @@ except ImportError:
         QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox,
         QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
         QLineEdit, QMessageBox, QPushButton, QRadioButton, QStyledItemDelegate,
-        QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QMenu,
+        QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QMenu, QAbstractSpinBox, QDoubleSpinBox,
         QInputDialog,
     )
     from PyQt6.QtGui import QAction, QKeySequence
@@ -525,9 +526,12 @@ class SalesWindow(QWidget):
         self.remaining_balance_label = QLabel("Remaining: Rs 0.00"); self.remaining_balance_label.setObjectName("amount")
         bottom.addWidget(self.retail_bill_discount_input); bottom.addWidget(self.paid_amount_input); bottom.addWidget(self.remaining_balance_label); bottom.addStretch(); 
         thermal = QPushButton("[ Print Thermal Receipt ]"); thermal.setObjectName("checkout"); thermal.clicked.connect(lambda: self.checkout("thermal"))
+        preview = QPushButton("Preview / Adjust Thermal")
+        preview.setToolTip("See the receipt at physical size and adjust its print layout")
+        preview.clicked.connect(self.show_thermal_preview)
         a5 = QPushButton("[ Print A5 Invoice ]"); a5.setObjectName("checkout"); a5.clicked.connect(lambda: self.checkout("a5")); 
         self.process_button = thermal
-        bottom.addWidget(thermal); bottom.addWidget(a5)
+        bottom.addWidget(thermal); bottom.addWidget(preview); bottom.addWidget(a5)
         root.addWidget(totals)
         self._billing_mode_changed()
         self._customer_type_changed()
@@ -1122,6 +1126,55 @@ class SalesWindow(QWidget):
             "receipt_header_notes": settings.get("receipt_header") or "",
             "receipt_footer_notes": settings.get("receipt_footer") or "",
         }
+
+    def _thermal_preview_sale_data(self) -> dict[str, Any]:
+        """Build the same receipt payload as checkout without saving a sale."""
+        items = self._cart_data()
+        gross = sum(float(item.get("price", 0.0)) * float(item.get("quantity", 1.0)) for item in items)
+        if self.wholesale_radio.isChecked():
+            discount = sum(
+                float(item.get("price", 0.0)) * float(item.get("quantity", 1.0))
+                * float(item.get("discount_percent", 0.0)) / 100.0
+                for item in items
+            )
+        else:
+            discount = min(self._number(self.retail_bill_discount_input), gross)
+        net = max(0.0, gross - discount)
+        thermal_items = [
+            {
+                "name": str(item.get("name", "")),
+                "qty": item.get("quantity", 1),
+                "price": float(item.get("price", 0.0)),
+                "discount_percent": float(item.get("discount_percent", 0.0)),
+                "total": float(item.get("total", 0.0)),
+                "category": str(item.get("category") or ""),
+            }
+            for item in items
+        ]
+        return {
+            "invoice_no": "PREVIEW",
+            "customer": self.walk_in_name_input.text().strip() or "Walk-in Customer",
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "items": thermal_items,
+            "gross": gross,
+            "discount": discount,
+            "net": net,
+            "paid_amount": net,
+            "credit_amount": 0.0,
+            "shop_info": self._load_shop_info(),
+        }
+
+    def show_thermal_preview(self) -> None:
+        """Open a live physical-size preview for the current cart."""
+        if self.cart.rowCount() == 0:
+            QMessageBox.information(self, "Thermal Preview", "Add at least one item to the cart first.")
+            return
+        dialog = ThermalReceiptPreviewDialog(
+            self._thermal_preview_sale_data(),
+            load_thermal_layout_settings(),
+            self,
+        )
+        dialog.exec()
 
     def checkout(self, print_format: str) -> None:
 

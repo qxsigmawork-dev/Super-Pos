@@ -9,7 +9,100 @@ import html
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
+
+
+DEFAULT_THERMAL_LAYOUT_SETTINGS: dict[str, float] = {
+    "thermal_paper_width_mm": 80.0,
+    "thermal_content_width_mm": 76.0,
+    "thermal_left_margin_mm": 0.0,
+    "thermal_right_margin_mm": 0.0,
+    "thermal_font_size_pt": 9.0,
+    "thermal_line_height": 1.15,
+}
+
+
+def _coerce_float(value: Any, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_thermal_layout_settings(settings: Mapping[str, Any] | None = None) -> dict[str, float]:
+    """Return safe physical layout values shared by preview, HTML, and printing.
+
+    Values are millimetres/typographic points, never screen pixels.  In
+    particular, the content is deliberately left-aligned: a thermal driver may
+    have a printable area smaller than the roll, but the application must not
+    introduce a second, accidental centering offset.
+    """
+    source = dict(settings or {})
+    raw_paper_width = source.get("thermal_paper_width_mm")
+    if raw_paper_width is None or raw_paper_width == "":
+        paper_size = str(source.get("thermal_paper_size") or "80mm").lower()
+        paper_width = 58.0 if "58" in paper_size else 80.0
+    else:
+        paper_width = _coerce_float(raw_paper_width, 80.0)
+    if paper_width <= 0:
+        paper_width = 80.0
+    paper_width = min(max(paper_width, 40.0), 120.0)
+
+    left = min(max(_coerce_float(source.get("thermal_left_margin_mm"), 0.0), 0.0), paper_width)
+    right = min(max(_coerce_float(source.get("thermal_right_margin_mm"), 0.0), 0.0), paper_width - left)
+    available_width = max(1.0, paper_width - left - right)
+    default_content_width = min(76.0, available_width)
+    content_width = _coerce_float(source.get("thermal_content_width_mm"), default_content_width)
+    content_width = min(max(content_width, 1.0), available_width)
+
+    return {
+        "thermal_paper_width_mm": paper_width,
+        "thermal_content_width_mm": content_width,
+        "thermal_left_margin_mm": left,
+        "thermal_right_margin_mm": right,
+        "thermal_font_size_pt": min(max(_coerce_float(source.get("thermal_font_size_pt"), 9.0), 5.0), 18.0),
+        "thermal_line_height": min(max(_coerce_float(source.get("thermal_line_height"), 1.15), 0.8), 2.0),
+    }
+
+
+def load_thermal_layout_settings() -> dict[str, float]:
+    """Load receipt geometry from config.json without failing printing."""
+    config_path = Path(get_resource_path("config.json"))
+    loaded: dict[str, Any] = {}
+    try:
+        if config_path.exists():
+            with config_path.open("r", encoding="utf-8") as stream:
+                value = json.load(stream)
+                if isinstance(value, dict):
+                    loaded = value
+    except (OSError, TypeError, ValueError):
+        pass
+    return normalize_thermal_layout_settings(loaded)
+
+
+def save_thermal_layout_settings(settings: Mapping[str, Any]) -> dict[str, float]:
+    """Persist validated receipt geometry while preserving other config keys."""
+    config_path = Path(get_resource_path("config.json"))
+    normalized = normalize_thermal_layout_settings(settings)
+    loaded: dict[str, Any] = {}
+    try:
+        if config_path.exists():
+            with config_path.open("r", encoding="utf-8") as stream:
+                value = json.load(stream)
+                if isinstance(value, dict):
+                    loaded = value
+    except (OSError, TypeError, ValueError):
+        loaded = {}
+
+    loaded.update(normalized)
+    loaded["thermal_paper_size"] = "58mm" if normalized["thermal_paper_width_mm"] < 69 else "80mm"
+    try:
+        config_path.write_text(json.dumps(loaded, indent=4), encoding="utf-8")
+    except OSError:
+        # Printing should still work if a packaged/read-only config is used.
+        pass
+    return normalized
+
 
 from utils.db_path_resolver import get_resource_path
 from utils.payment_breakdown import resolve_payment_breakdown
@@ -140,7 +233,10 @@ def _resolve_receipt_item(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
+def generate_thermal_receipt_html(
+    sale_data: dict[str, Any],
+    layout_settings: Mapping[str, Any] | None = None,
+) -> str:
     """
     Generate a clean, 80mm-width thermal receipt HTML document.
 
@@ -160,6 +256,14 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
     """
 
     # ========== 1. EXTRACT SHOP INFO AND CALCULATE TOTALS ==========
+    layout = normalize_thermal_layout_settings(layout_settings or load_thermal_layout_settings())
+    paper_width_mm = layout["thermal_paper_width_mm"]
+    content_width_mm = layout["thermal_content_width_mm"]
+    left_margin_mm = layout["thermal_left_margin_mm"]
+    right_margin_mm = layout["thermal_right_margin_mm"]
+    font_size_pt = layout["thermal_font_size_pt"]
+    line_height = layout["thermal_line_height"]
+
     shop = _safe_shop_info(sale_data)
     shop_name = html.escape(shop["business_name"] or "")
     shop_branch = html.escape(shop["branch_location"] or "")
@@ -209,9 +313,6 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
             price = _safe_float(normalized_item.get("price", 0.0))
             item_total = _safe_float(normalized_item.get("total", qty * price))
 
-            if len(item_name) > 15:
-                item_name = item_name[:15]
-
             items_html += f"""        <tr>
             <td style="width:38%; text-align:left; border-right:1px solid #000; padding:3px 2px; font-weight:bold; word-break: break-all; overflow-wrap: anywhere; white-space: normal;">{item_name}</td>
             <td style="width:14%; text-align:center; border-right:1px solid #000; padding:3px 2px; font-weight:bold;">{qty:g}</td>
@@ -226,64 +327,57 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
 """
 
     # ========== 3. BUILD COMPLETE THERMAL RECEIPT HTML ==========
-    header_line = "\n".join(
-        part for part in [
-            shop_name,
-            shop_branch,
-            shop_address,
-            shop_contact,
-            receipt_header,
-        ] if part
-    )
-
     footer_text = receipt_footer or "THANK YOU FOR SHOPPING WITH US"
     tendered_value = max(paid_amount, 0.0)
-    balance_value = max((tendered_value - net), 0.0)
+    balance_value = max((net - tendered_value), 0.0)
+    receipt_header_html = html.escape(receipt_header).replace("\n", "<br>")
+    footer_html = html.escape(footer_text).replace("\n", "<br>")
 
     html_content = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
     <style>
-        *{{
-            border: 1px solid #ccc;
-        }}
         @page {{
-            size: 79mm auto;
+            size: {paper_width_mm:g}mm auto;
             margin: 0;
         }}
         html, body {{
             margin: 0;
             padding: 0;
-            width: 100%;
-            max-width: 100vw;
+            width: {paper_width_mm:g}mm;
             box-sizing: border-box;
             background: #fff;
-            color: #000000;
+            color: #000;
             font-family: 'Courier New', monospace;
-            font-weight: 900;
-            letter-spacing: 0.02em;
+            font-weight: bold;
+            letter-spacing: 0.01em;
         }}
         body {{
-            margin: 0 auto;
-            padding: 0 1mm;
-            line-height: 1.2;
-            font-size: 0.8rem;
+            line-height: {line_height:g};
+            font-size: {font_size_pt:g}pt;
+        }}
+        /* Physical calibration: the default 76mm content is left aligned.
+           The old centered `margin: 0 auto` and `padding: 0 1mm` layout is intentionally gone. */
+        .receipt-content {{
+            width: {content_width_mm:g}mm;
+            margin-left: {left_margin_mm:g}mm;
+            margin-right: {right_margin_mm:g}mm;
+            box-sizing: border-box;
+            overflow: hidden;
         }}
         table {{
             width: 100%;
-            max-width: 100vw;
             border-collapse: collapse;
             table-layout: fixed;
-            border: 1px solid #000;
         }}
         th, td {{
             font-family: 'Courier New', monospace;
-            font-weight: 900;
-            color: #000000;
+            font-weight: bold;
+            color: #000;
             padding: 1px 0;
             vertical-align: top;
-            font-size: 0.7rem;
+            font-size: {font_size_pt:g}pt;
         }}
         .header-block {{
             text-align: center;
@@ -291,14 +385,14 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
             margin: 0 0 2px 0;
         }}
         .shop-name {{
-            font-size: 12pt;
-            font-weight: 900;
+            font-size: {font_size_pt + 3:g}pt;
+            font-weight: bold;
             text-transform: uppercase;
             letter-spacing: 0.04em;
         }}
         .meta-line {{
-            font-size: 8.5pt;
-            font-weight: 900;
+            font-size: {max(font_size_pt - 1, 6):g}pt;
+            font-weight: bold;
         }}
         .items-box {{
             border: 1.2px solid #000;
@@ -310,9 +404,9 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
         .items-box th {{
             background: #000;
             color: #fff;
-            font-size: 0.7rem;
+            font-size: {font_size_pt:g}pt;
             font-family: 'Courier New', monospace;
-            font-weight: 900;
+            font-weight: bold;
             text-transform: uppercase;
             border-right: 1px solid #000;
             border-bottom: 1.2px solid #000;
@@ -321,28 +415,28 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
             white-space: nowrap;
         }}
         .items-box td {{
-            font-size: 0.7rem;
+            font-size: {font_size_pt:g}pt;
             font-family: 'Courier New', monospace;
-            font-weight: 900;
+            font-weight: bold;
             border-right: 1px solid #000;
             border-bottom: 1px solid #000;
             padding: 2px 1px;
             white-space: nowrap;
         }}
         .label {{
-            font-size: 0.7rem;
-            font-weight: 900;
+            font-size: {font_size_pt:g}pt;
+            font-weight: bold;
         }}
         .value {{
-            font-size: 0.7rem;
+            font-size: {font_size_pt:g}pt;
             text-align: right;
-            font-weight: 900;
+            font-weight: bold;
         }}
         .totals {{
             width: 100%;
-            font-size: 0.7rem;
+            font-size: {font_size_pt:g}pt;
             margin-top: 3px;
-            font-weight: 900;
+            font-weight: bold;
         }}
         .totals td {{
             padding: 1px 0;
@@ -355,22 +449,23 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
         .grand {{
             border-top: 2px solid #000;
             border-bottom: 2px solid #000;
-            font-size: 0.7rem;
+            font-size: {font_size_pt:g}pt;
             text-transform: uppercase;
             padding-top: 2px;
             padding-bottom: 2px;
-            font-weight: 900;
+            font-weight: bold;
         }}
         .footer-message {{
             text-align: center;
             margin-top: 3px;
-            font-size: 0.7rem;
+            font-size: {font_size_pt:g}pt;
             text-transform: uppercase;
-            font-weight: 900;
+            font-weight: bold;
         }}
     </style>
 </head>
 <body>
+<div class="receipt-content">
     <div class="header-block">
         <div class="shop-name">{shop_name}</div>
         {f'<div class="meta-line">{shop_branch}</div>' if shop_branch else ''}
@@ -379,6 +474,7 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
         <div class="meta-line">INVOICE #: {invoice_no}</div>
         <div class="meta-line">CUSTOMER: {customer_name}</div>
         <div class="meta-line">DATE: {html.escape(date_str)}</div>
+        {f'<div class="meta-line">{receipt_header_html}</div>' if receipt_header_html else ''}
     </div>
 
     <table class="items-box" cellspacing="0" cellpadding="0">
@@ -396,13 +492,22 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
     </table>
 
     <table class="totals" cellspacing="0" cellpadding="0">
+        <tr>
+            <td style="text-align:left;">TENDERED</td>
+            <td style="text-align:right;">Rs. {tendered_value:,.2f}</td>
+        </tr>
+        <tr>
+            <td style="text-align:left;">BALANCE</td>
+            <td style="text-align:right;">Rs. {balance_value:,.2f}</td>
+        </tr>
         <tr class="grand">
             <td style="text-align:left;">BILL TOTAL</td>
             <td style="text-align:right;">Rs. {net:,.2f}</td>
         </tr>
     </table>
 
-    <div class="footer-message">{footer_text.upper()}</div>
+    <div class="footer-message">{footer_html.upper()}</div>
+</div>
 </body>
 </html>
 """
@@ -472,8 +577,9 @@ def print_thermal_receipt(
                 if alternate_name:
                     selected_thermal_printer_name = alternate_name
 
-        # Generate HTML content
-        html_content = generate_thermal_receipt_html(sale_data)
+        # Generate HTML using the exact same physical settings as the preview.
+        layout = load_thermal_layout_settings()
+        html_content = generate_thermal_receipt_html(sale_data, layout)
 
         # Route the document to the thermal printer at its native resolution.
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
@@ -482,11 +588,11 @@ def print_thermal_receipt(
         if selected_thermal_printer_name:
             printer.setPrinterName(selected_thermal_printer_name)
 
-        # 80mm thermal roll with zero margins. Keep the page and document in the
-        # same coordinate system: QTextDocument uses typographic points, while a
-        # printer's device pixels depend on its DPI. A hardcoded 270 device-unit
-        # width is what caused receipts to occupy only part of the roll.
-        page_width_mm = 80.0
+        # Keep the page/document width in physical millimetres converted to
+        # typographic points. Do not use a driver-reported pixel width here: on
+        # some thermal drivers that width is only the inset printable rectangle,
+        # which was the source of the large left offset and narrow output.
+        page_width_mm = layout["thermal_paper_width_mm"]
         page_height_mm = 1000.0
 
         page_size = QPageSize(QSizeF(page_width_mm, page_height_mm), QPageSize.Unit.Millimeter)
@@ -504,7 +610,10 @@ def print_thermal_receipt(
         document = QTextDocument()
         document.setDocumentMargin(0)
         document.setHtml(html_content)
-        page_size_points = _printer_page_size_points(printer, page_width_mm, page_height_mm)
+        page_size_points = QSizeF(
+            page_width_mm * 72.0 / 25.4,
+            page_height_mm * 72.0 / 25.4,
+        )
         document.setPageSize(page_size_points)
         document.setTextWidth(page_size_points.width())
         document.print_(printer)

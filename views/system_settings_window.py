@@ -33,6 +33,12 @@ class SystemSettingsWindow(QWidget):
         "thermal_printer": "A6S",
         "label_printer": "A6S",
         "thermal_paper_size": "80mm",
+        "thermal_paper_width_mm": 80.0,
+        "thermal_content_width_mm": 76.0,
+        "thermal_left_margin_mm": 0.0,
+        "thermal_right_margin_mm": 0.0,
+        "thermal_font_size_pt": 9.0,
+        "thermal_line_height": 1.15,
         "a5_printer": "HP LaserJet 1018",
         "a5_orientation": "Portrait",
         "print_strategy": "Ask Every Checkout",
@@ -174,9 +180,34 @@ class SystemSettingsWindow(QWidget):
         self.label_printer_combo.addItems(printers)
         self.thermal_paper_size_combo = QComboBox()
         self.thermal_paper_size_combo.addItems(["80mm", "58mm"])
+        self.thermal_paper_width_spin = QDoubleSpinBox()
+        self.thermal_paper_width_spin.setRange(40.0, 120.0)
+        self.thermal_paper_width_spin.setDecimals(1)
+        self.thermal_paper_width_spin.setSuffix(" mm")
+        self.thermal_content_width_spin = QDoubleSpinBox()
+        self.thermal_content_width_spin.setRange(1.0, 120.0)
+        self.thermal_content_width_spin.setDecimals(1)
+        self.thermal_content_width_spin.setSuffix(" mm")
+        self.thermal_left_margin_spin = QDoubleSpinBox()
+        self.thermal_left_margin_spin.setRange(0.0, 50.0)
+        self.thermal_left_margin_spin.setDecimals(1)
+        self.thermal_left_margin_spin.setSuffix(" mm")
+        self.thermal_right_margin_spin = QDoubleSpinBox()
+        self.thermal_right_margin_spin.setRange(0.0, 50.0)
+        self.thermal_right_margin_spin.setDecimals(1)
+        self.thermal_right_margin_spin.setSuffix(" mm")
+        self.thermal_font_size_spin = QDoubleSpinBox()
+        self.thermal_font_size_spin.setRange(5.0, 18.0)
+        self.thermal_font_size_spin.setDecimals(1)
+        self.thermal_font_size_spin.setSuffix(" pt")
         thermal_layout.addRow("Select Thermal Printer:", self.thermal_printer_combo)
         thermal_layout.addRow("Select Label Printer:", self.label_printer_combo)
-        thermal_layout.addRow("Paper Size:", self.thermal_paper_size_combo)
+        thermal_layout.addRow("Paper preset:", self.thermal_paper_size_combo)
+        thermal_layout.addRow("Paper width:", self.thermal_paper_width_spin)
+        thermal_layout.addRow("Print/content width:", self.thermal_content_width_spin)
+        thermal_layout.addRow("Left offset:", self.thermal_left_margin_spin)
+        thermal_layout.addRow("Right margin:", self.thermal_right_margin_spin)
+        thermal_layout.addRow("Receipt text size:", self.thermal_font_size_spin)
         
         # A5 Printer Group
         a5_group = QGroupBox("A5 Page Printer Settings (for Invoices)")
@@ -352,6 +383,12 @@ class SystemSettingsWindow(QWidget):
             "thermal_printer": self.thermal_printer_combo.currentText(),
             "label_printer": self.label_printer_combo.currentText(),
             "thermal_paper_size": self.thermal_paper_size_combo.currentText(),
+            "thermal_paper_width_mm": self.thermal_paper_width_spin.value(),
+            "thermal_content_width_mm": self.thermal_content_width_spin.value(),
+            "thermal_left_margin_mm": self.thermal_left_margin_spin.value(),
+            "thermal_right_margin_mm": self.thermal_right_margin_spin.value(),
+            "thermal_font_size_pt": self.thermal_font_size_spin.value(),
+            "thermal_line_height": 1.15,
             "a5_printer": self.a5_printer_combo.currentText(),
             "a5_orientation": self.a5_orientation_combo.currentText(),
             "print_strategy": self.print_strategy_combo.currentText(),
@@ -378,6 +415,11 @@ class SystemSettingsWindow(QWidget):
         self.thermal_printer_combo.setCurrentText(settings["thermal_printer"])
         self.label_printer_combo.setCurrentText(settings.get("label_printer", settings["thermal_printer"]))
         self.thermal_paper_size_combo.setCurrentText(settings["thermal_paper_size"])
+        self.thermal_paper_width_spin.setValue(float(settings.get("thermal_paper_width_mm", 80.0)))
+        self.thermal_content_width_spin.setValue(float(settings.get("thermal_content_width_mm", min(settings.get("thermal_paper_width_mm", 80.0), 76.0))))
+        self.thermal_left_margin_spin.setValue(float(settings.get("thermal_left_margin_mm", 0.0)))
+        self.thermal_right_margin_spin.setValue(float(settings.get("thermal_right_margin_mm", 0.0)))
+        self.thermal_font_size_spin.setValue(float(settings.get("thermal_font_size_pt", 9.0)))
         self.a5_printer_combo.setCurrentText(settings["a5_printer"])
         self.a5_orientation_combo.setCurrentText(settings["a5_orientation"])
         self.print_strategy_combo.setCurrentText(settings["print_strategy"])
