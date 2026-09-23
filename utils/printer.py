@@ -3,14 +3,9 @@ Advanced printing services for SuperPOS using PySide6 QPrinter.
 """
 import logging
 
-try:
-    from PySide6.QtPrintSupport import QPrinter
-    from PySide6.QtGui import QTextDocument, QPageSize, QPageLayout, QPainter
-    from PySide6.QtCore import QSizeF, QMarginsF, QRectF
-except ImportError:
-    from PyQt6.QtPrintSupport import QPrinter
-    from PyQt6.QtGui import QTextDocument, QPageSize, QPageLayout, QPainter
-    from PyQt6.QtCore import QSizeF, QMarginsF, QRectF
+from PySide6.QtPrintSupport import QPrinter
+from PySide6.QtGui import QTextDocument, QPageSize, QPageLayout, QPainter
+from PySide6.QtCore import QSizeF, QMarginsF, QRectF
 
 logger = logging.getLogger(__name__)
 

@@ -165,6 +165,20 @@ class AIBillScannerDialog(QDialog):
             return
 
         try:
+            # === STEP 1: Validate and load image if provided ===
+            bill_image = None
+            if self.image_path:
+                image_path_obj = Path(self.image_path)
+                if not image_path_obj.exists():
+                    QMessageBox.critical(self, "Image Not Found", f"The selected image file does not exist:\n{self.image_path}")
+                    return
+                try:
+                    from PIL import Image
+                    bill_image = Image.open(self.image_path)
+                except Exception as exc:
+                    QMessageBox.critical(self, "Image Load Failed", f"Could not load the image file:\n{exc}")
+                    return
+
             client = genai.Client(api_key=api_key)
             prompt = """
             Extract purchase items from this bill and return JSON only.
@@ -177,15 +191,15 @@ class AIBillScannerDialog(QDialog):
             Bill:
             """ + text
             last_error = None
-            payload = [prompt, image] if self.image_path else prompt
             for model_name in get_gemini_model_candidates():
                 try:
-                    if self.image_path:
-                        from PIL import Image
-                        image = Image.open(self.image_path)
-                        response = client.models.generate_content(model=model_name, contents=[prompt, image])
+                    # === STEP 2: Build request payload with validated image (if any) ===
+                    if bill_image is not None:
+                        contents = [prompt, bill_image]
                     else:
-                        response = client.models.generate_content(model=model_name, contents=prompt)
+                        contents = prompt
+                    response = client.models.generate_content(model=model_name, contents=contents)
+                    # === STEP 3: Parse strict JSON output ===
                     parsed = self._parse_json_response(getattr(response, "text", str(response)))
                     if not parsed:
                         raise ValueError("No valid JSON data found in Gemini response.")
@@ -202,20 +216,29 @@ class AIBillScannerDialog(QDialog):
 
     @staticmethod
     def _parse_json_response(response_text: str):
+        """Parse JSON from Gemini response, stripping markdown codeblocks if present."""
         text = response_text.strip()
+        
+        # Remove markdown codeblock fences (``` or ```json)
         if text.startswith("```"):
-            text = re.sub(r"^```(?:json)?\s*", "", text)
-            text = re.sub(r"\s*```$", "", text)
+            # Match opening fence with optional language (json, etc.)
+            text = re.sub(r"^```(?:json)?\s*\n?", "", text)
+            # Match closing fence
+            text = re.sub(r"\n?```\s*$", "", text)
+            text = text.strip()
+        
+        # Extract JSON array if it's embedded in other text
         match = re.search(r"\[[\s\S]*\]", text)
         if match:
             text = match.group(0)
+        
         try:
             data = json.loads(text)
             if isinstance(data, list):
                 return data
-        except json.JSONDecodeError:
             return []
-        return []
+        except json.JSONDecodeError as exc:
+            return []
 
     @staticmethod
     def _generate_sku() -> str:

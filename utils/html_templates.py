@@ -6,12 +6,19 @@ from datetime import datetime
 
 ASSETS_PATH = "assets/logo.png" # Assuming a fixed path relative to execution
 
+def _resolve_shop_header(invoice_data: dict) -> tuple[str, str, str]:
+    shop_info = invoice_data.get("shop_info") or {}
+    if not isinstance(shop_info, dict):
+        shop_info = {}
+    shop_name = shop_info.get("shop_name") or shop_info.get("brand_name") or shop_info.get("business_name") or "Business Name"
+    shop_address = shop_info.get("shop_address") or shop_info.get("address") or "Urdu Bazar, Lalamusa"
+    shop_phone = shop_info.get("shop_phone") or shop_info.get("phone") or shop_info.get("contact") or "0321-6203640"
+    return str(shop_name), str(shop_address), str(shop_phone)
+
 def get_thermal_receipt_html(invoice_data: dict) -> str:
     """Generates an 80mm thermal receipt HTML document."""
-    
-    shop_name = "SUPER STATIONERS & SPORTS"
-    address = "Lalamusa"
-    contact = "0300-1234567" # Placeholder
+
+    shop_name, address, contact = _resolve_shop_header(invoice_data)
     footer_message = "Thank you for shopping with us!"
 
     invoice_id = html.escape(invoice_data.get("invoice_no", "N/A"))
@@ -19,6 +26,7 @@ def get_thermal_receipt_html(invoice_data: dict) -> str:
     date_str = datetime.now().strftime("%d-%b-%Y %I:%M %p")
     
     items_html = ""
+    line_total_sum = 0.0
     for item in invoice_data.get("items", []):
         name = html.escape(item.get('name', ''))
         # keep description compact for narrow receipts
@@ -26,7 +34,8 @@ def get_thermal_receipt_html(invoice_data: dict) -> str:
             name = name[:31] + "…"
         qty = item.get('quantity', 0)
         rate = item.get('price', 0.0)
-        total = item.get('total', 0.0)
+        total = float(item.get('total', item.get('price', 0) * item.get('qty', 1)) or 0.0)
+        line_total_sum += total
         items_html += f"""
         <tr>
             <td width="15%" style="padding:2px 4px; text-align:center;">{qty:g}x</td>
@@ -37,7 +46,8 @@ def get_thermal_receipt_html(invoice_data: dict) -> str:
 
     gross = invoice_data.get('gross_total', 0.0)
     discount = invoice_data.get('cart_discount', 0.0)
-    net = invoice_data.get('net_total', 0.0)
+    order_discount_amount = float(invoice_data.get('order_discount_amount', 0.0) or 0.0)
+    net = line_total_sum - order_discount_amount
     
     # Optional fields for cash transactions
     cash_paid = invoice_data.get('cash_paid')
@@ -55,9 +65,11 @@ def get_thermal_receipt_html(invoice_data: dict) -> str:
         <style>
             @page {{ size: 80mm auto; margin: 0mm; }}
             body {{ 
-                width: 100%; 
+                width: 90%; 
                 margin: 0; 
                 padding: 0; 
+                padding-right: 10px; 
+                padding-left: 0; 
                 font-family: monospace, Arial, sans-serif; 
                 font-size: 11px; 
                 line-height: 1.3; 
@@ -184,10 +196,8 @@ def get_thermal_receipt_html(invoice_data: dict) -> str:
 def get_a5_invoice_html(invoice_data: dict) -> str:
     """Generates a premium full-page A5 invoice HTML document."""
 
-    shop_name = "SUPER STATIONERS & SPORTS"
+    shop_name, shop_address, shop_phone = _resolve_shop_header(invoice_data)
     shop_tagline = "Retail & Wholesale Stationers"
-    shop_address = "Main Bazar, Lalamusa"
-    shop_phone = "0300-1234567"
 
     invoice_no = html.escape(invoice_data.get("invoice_no", "N/A"))
     customer_name = html.escape(invoice_data.get("customer_name", "Walk-in"))
@@ -202,12 +212,14 @@ def get_a5_invoice_html(invoice_data: dict) -> str:
     logo_html = f'<img src="{ASSETS_PATH}" width="120" alt="Logo"><br>' if True else ''
 
     items_html = ""
+    line_total_sum = 0.0
     for i, item in enumerate(invoice_data.get("items", []), 1):
         description = html.escape(item.get('name', ''))
         quantity = item.get('quantity', 0)
         rate = item.get('price', 0.0)
         discount_amount = item.get('discount', 0.0)
-        total = item.get('total', 0.0)
+        total = float(item.get('total', item.get('price', 0) * item.get('qty', 1)) or 0.0)
+        line_total_sum += total
         items_html += f"""
         <tr>
             <td>{i}</td>
@@ -221,7 +233,8 @@ def get_a5_invoice_html(invoice_data: dict) -> str:
 
     gross = invoice_data.get('gross_total', 0.0)
     discount = invoice_data.get('cart_discount', 0.0)
-    net = invoice_data.get('net_total', 0.0)
+    order_discount_amount = float(invoice_data.get('order_discount_amount', 0.0) or 0.0)
+    net = line_total_sum - order_discount_amount
     paid_html = f"<tr><td>Paid Amount:</td><td class=\"right\">Rs {paid_amount:,.2f}</td></tr>" if paid_amount is not None else ""
     balance_html = f"<tr><td>Balance Due:</td><td class=\"right\">Rs {balance_due:,.2f}</td></tr>" if balance_due is not None else ""
 

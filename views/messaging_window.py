@@ -6,6 +6,7 @@ import urllib.parse
 from pathlib import Path
 
 from utils.db_path_resolver import get_resource_path
+from db_helper import DB_PATH
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QGroupBox, QMessageBox, QGridLayout, QComboBox,
@@ -16,10 +17,10 @@ from PySide6.QtGui import QFont, QIcon, QStandardItemModel, QStandardItem
 
 class MessagingWindow(QWidget):
     """
-    Messaging & WhatsApp Notifications module for Super Stationers & Sports.
+    Messaging & WhatsApp Notifications module.
     Allows sending pre-filled WhatsApp messages to registered Khata customers.
     """
-    DB_FILE = get_resource_path("super_pos.db")
+    DB_FILE = DB_PATH
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -146,7 +147,7 @@ class MessagingWindow(QWidget):
     def _load_customers(self):
         """Loads customers from the database into the QComboBox model."""
         try:
-            with sqlite3.connect(self.DB_FILE) as conn:
+            with sqlite3.connect(DB_PATH) as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
                 query = """
@@ -210,10 +211,11 @@ class MessagingWindow(QWidget):
         balance = f"{customer_data['balance']:,.2f}"
 
         message = ""
+        shop_name = str(__import__('database.db_manager', fromlist=['get_shop_metadata']).get_shop_metadata().get('shop_name') or 'Business Name')
         if template_name == "Khata Balance Reminder":
             message = f"""Dear {customer_name},
 
-Your remaining balance at Super Stationers & Sports is Rs. {balance}.
+Your remaining balance at {shop_name} is Rs. {balance}.
 
 Kindly clear at your earliest. Thank you!"""
         elif template_name == "Payment Receipt Confirmation":
@@ -223,7 +225,7 @@ Kindly clear at your earliest. Thank you!"""
 This is to confirm we have received a payment from you. Your account balance has been updated.
 
 Thank you for your business!
-Super Stationers & Sports"""
+{shop_name}"""
         
         self.message_body_edit.setPlainText(message)
 

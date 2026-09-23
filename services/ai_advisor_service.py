@@ -10,6 +10,7 @@ from PySide6.QtCore import QObject, Signal
 
 from services.ai_base_service import get_active_gemini_model, get_gemini_model_candidates
 from utils.db_path_resolver import get_db_connection, get_resource_path
+from db_helper import DB_PATH
 
 try:
     from google import genai
@@ -41,8 +42,7 @@ class MarketAdvisorWorker(QObject):
         return ""
 
     def _fetch_product_snapshot(self) -> dict[str, Any]:
-        db_path = get_resource_path("super_pos.db")
-        conn = sqlite3.connect(str(db_path))
+        conn = sqlite3.connect(DB_PATH)
         conn.row_factory = sqlite3.Row
         try:
             month_label = datetime.now().strftime("%B %Y")
@@ -100,14 +100,19 @@ class MarketAdvisorWorker(QObject):
 
             payload = self._fetch_product_snapshot()
             prompt = (
-                "Act as an expert retail business analyst for stationery and sports shops in Pakistan.\n"
+                "Aap ek expert retail business analyst hain aur Pakistan ke stationery aur sports dukaandaaron ke liye kaam karte hain.\n"
                 f"Current Date/Season: {payload['current_date']} ({payload['current_month']}). Shop Category: {payload['shop_category']}.\n"
-                "Analyze current seasonal trends, upcoming school/board exam cycles, sports tournaments, and market demand in Punjab, Pakistan.\n"
-                "Provide structured actionable business recommendations:\n"
-                "1. Top 5 trending items the shopkeeper MUST stock right now.\n"
-                "2. Items currently seeing declining demand.\n"
-                "3. Practical tips to maximize profit this month.\n"
-                "Format response in clean bullet points in clear Roman Urdu / English.\n\n"
+                "Apni jawab ko sirf clean, natural Roman Urdu mein likhein. Urdu ko English alphabets mein likhna hai, jaise 'Aapki dukan', 'Yeh items jald order karein', 'Khata ka jaiza'.\n"
+                "Bilkul bhi pure English answer na dein. Arabic script ya Urdu Nastaliq script mein koi bhi jawab na likhein.\n"
+                "Aapka jawab professional, encouraging, aur retail shopkeeper ke liye concise hona chahiye.\n"
+                "Response ko ye headings ke sath organize karein:\n"
+                "- 📊 Karobar aur Khata ka Jaiza (Sales & Ledger Review)\n"
+                "- ⚠️ Kam Stock ki Nishandahi (Low Stock Alerts)\n"
+                "- 💡 Karobari Mashware aur Munafa barhane ke Tareeqe (Actionable Tips)\n"
+                "Har heading ke under bullet points ho.\n"
+                "Review ke liye local market trends, school/board exam season, sports events, and demand in Punjab, Pakistan ko consider karein.\n"
+                "Fast but practical recommendations den. Focus on what the shopkeeper should do immediately to improve sales, reduce dead stock, protect cash flow, and increase profit.\n"
+                "Agar low stock items ki information ho to unko prioritize karen.\n\n"
                 "Quick inventory context (JSON):\n"
                 + json.dumps(payload, ensure_ascii=False, indent=2)
             )

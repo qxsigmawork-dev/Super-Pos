@@ -5,49 +5,42 @@ import sqlite3
 import sys
 from pathlib import Path
 
-SAFE_DB_DIR = Path(r"C:\SuperPOS_Data")
-SAFE_DB_PATH = SAFE_DB_DIR / "super_pos.db"
-DB_PATH = str(SAFE_DB_PATH)
+from db_helper import DB_PATH
+
+PROGRAMDATA_DIR = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+SAFE_DB_DIR = Path(os.path.join(PROGRAMDATA_DIR, "SuperPOS Data"))
+SAFE_DB_DIR.mkdir(parents=True, exist_ok=True)
+SAFE_DB_PATH = Path(DB_PATH)
+SAFE_DB_DIR = SAFE_DB_PATH.parent
+SAFE_DB_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _legacy_database_candidates() -> list[Path]:
-    """Return likely legacy database locations that may contain app data."""
-    candidates = []
+    """Legacy project-root database locations are intentionally ignored."""
     project_root = Path(__file__).resolve().parent.parent
-    for candidate in [
+    return [
         project_root / "super_pos.db",
         Path.cwd() / "super_pos.db",
-    ]:
-        if candidate not in candidates:
-            candidates.append(candidate)
-    return candidates
+    ]
 
 
 def migrate_legacy_database_if_needed() -> Path:
-    """Copy a legacy app-root database into the safe C Drive location if needed."""
+    """Ensure the canonical ProgramData database exists without copying stale local test data."""
     SAFE_DB_DIR.mkdir(parents=True, exist_ok=True)
-    if SAFE_DB_PATH.exists():
-        return SAFE_DB_PATH
-
-    for legacy_db in _legacy_database_candidates():
-        if legacy_db.exists():
-            shutil.copy2(legacy_db, SAFE_DB_PATH)
-            print(f"[DB MIGRATION] Migrated database from {legacy_db} to {SAFE_DB_PATH}")
-            return SAFE_DB_PATH
-
+    if not SAFE_DB_PATH.exists():
+        SAFE_DB_PATH.touch()
     return SAFE_DB_PATH
 
 
 def get_db_path() -> Path:
-    """Always resolve the SQLite database to the safe C Drive storage location."""
-    os.makedirs(r"C:\SuperPOS_Data", exist_ok=True)
-    return migrate_legacy_database_if_needed()
+    """Always resolve the SQLite database to the safe ProgramData storage location."""
+    SAFE_DB_DIR.mkdir(parents=True, exist_ok=True)
+    return Path(DB_PATH)
 
 
 def get_db_connection(timeout: int = 30) -> sqlite3.Connection:
     """Return a centralized SQLite connection against the C Drive database."""
-    db_path = get_db_path()
-    connection = sqlite3.connect(str(db_path), timeout=timeout)
+    connection = sqlite3.connect(DB_PATH, timeout=timeout)
     connection.execute("PRAGMA busy_timeout = 3000")
     return connection
 
@@ -63,7 +56,7 @@ def get_resource_path(resource_name: str) -> Path:
     to ensure compatibility with both development and PyInstaller-bundled executables.
 
     Special-case the main SQLite database so all app reads/writes go to
-    C:\SuperPOS_Data\super_pos.db even when the executable starts elsewhere.
+    C:\\ProgramData\\SuperPOS Data\\super_pos.db even when the executable starts elsewhere.
     """
     if resource_name == "super_pos.db" or Path(resource_name).name == "super_pos.db":
         return get_db_path()

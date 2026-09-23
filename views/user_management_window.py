@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QIcon
 from utils.db_path_resolver import get_resource_path
+from database.db_manager import get_shop_metadata
 
 class PasswordChangeDialog(QDialog):
     """
@@ -50,15 +51,16 @@ class PasswordChangeDialog(QDialog):
 
 class UserManagementWindow(QWidget):
     """
-    User Management window for Super Stationers & Sports.
+    User Management window.
     Provides functionalities for adding, updating, and managing user accounts.
     """
     user_updated = Signal()
 
     def __init__(self, db_path=None, user_info=None, parent=None):
         super().__init__(parent)
-        self.db_path = db_path if db_path is not None else get_resource_path('super_pos.db')
+        self.db_path = db_path if db_path is not None else DB_PATH
         self.user_info = user_info or {}
+        self.shop_name = str(get_shop_metadata().get("shop_name") or "Business Name")
         self.current_user_id = None
         self._init_db()
         self._init_ui()
@@ -83,13 +85,43 @@ class UserManagementWindow(QWidget):
                         view_profit_reports INTEGER DEFAULT 0
                     )
                 """)
+
+                user_count = cursor.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                if user_count == 0:
+                    default_password = "ITALO12"
+                    default_hash = hashlib.sha256(default_password.encode("utf-8")).hexdigest()
+                    cursor.execute(
+                        """
+                        INSERT INTO users (
+                            full_name,
+                            username,
+                            password_hash,
+                            role,
+                            account_status,
+                            allow_discount_override,
+                            allow_inventory_deletion,
+                            view_profit_reports
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            "Administrator",
+                            "ITALO",
+                            default_hash,
+                            "Admin",
+                            "Active",
+                            1,
+                            1,
+                            1,
+                        ),
+                    )
+
                 conn.commit()
         except sqlite3.Error as e:
             self._show_message("Database Error", f"An error occurred during database initialization: {e}", QMessageBox.Icon.Critical)
 
     def _init_ui(self):
         """Initializes the user interface."""
-        self.setWindowTitle("User Management - Super Stationers & Sports")
+        self.setWindowTitle(f"User Management - {self.shop_name}")
         self.setGeometry(100, 100, 1200, 800)
         self.setWindowIcon(QIcon(str(get_resource_path("assets/user.png"))))
 

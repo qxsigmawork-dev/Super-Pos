@@ -28,15 +28,16 @@ class NumericInputAutoSelector(QObject):
     """Selects numeric input contents after Qt has completed focus handling."""
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.FocusIn:
-            if isinstance(watched, QAbstractSpinBox):
-                _schedule_safe_select_all(watched)
-            elif isinstance(watched, QLineEdit) and (
-                watched.property("autoSelectOnFocus")
-                or isinstance(watched.parentWidget(), QAbstractSpinBox)
-            ):
-                _schedule_safe_select_all(watched)
-        return super().eventFilter(watched, event)
+        if event.type() != QEvent.Type.FocusIn:
+            return False
+        if isinstance(watched, QAbstractSpinBox):
+            _schedule_safe_select_all(watched)
+        elif isinstance(watched, QLineEdit) and (
+            watched.property("autoSelectOnFocus")
+            or isinstance(watched.parentWidget(), QAbstractSpinBox)
+        ):
+            _schedule_safe_select_all(watched)
+        return False
 
 
 def install_numeric_input_auto_select(app: QApplication | None = None) -> NumericInputAutoSelector:

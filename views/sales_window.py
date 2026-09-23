@@ -1,8 +1,8 @@
-"""Sales and billing counter for Super Stationers & Sports.
+"""Sales and billing counter for the configured business.
 
 The widget accepts either an existing sqlite3.Connection or a database path::
 
-    counter = SalesWindow("super_pos.db")
+    counter = SalesWindow(DB_PATH)
 
 It deliberately permits stock to become negative.  This is important for a
 busy counter: stock discrepancies are dealt with later, never by blocking a
@@ -16,6 +16,8 @@ import os
 import re
 import sqlite3
 import sys
+import threading
+import traceback
 import urllib.parse
 import webbrowser
 from datetime import datetime
@@ -24,38 +26,32 @@ from typing import Any, Optional
 
 from views.a5_invoice_printer import print_a5_invoice
 from views.thermal_printer import print_thermal_receipt
+from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
 
-try:
-    from PySide6.QtCore import QObject, Signal, Slot, Qt, QEvent, QTimer, QThread
-    from PySide6.QtGui import QPageSize, QTextDocument
-    from PySide6.QtPrintSupport import QPrintDialog, QPrinter
-    from PySide6.QtWidgets import (
-        QAbstractItemView, QApplication, QButtonGroup, QComboBox, QCompleter, QDialog, QDialogButtonBox,
-        QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-        QLineEdit, QMessageBox, QPushButton, QRadioButton, QStyledItemDelegate,
-        QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QMenu, QAbstractSpinBox, QDoubleSpinBox,
-        QInputDialog,
-    )
-    from PySide6.QtGui import QAction, QKeySequence
-except ImportError:
-    from PyQt6.QtCore import QObject, Signal, Slot, Qt, QEvent, QTimer, QThread
-    from PyQt6.QtGui import QPageSize, QTextDocument
-    from PyQt6.QtPrintSupport import QPrintDialog, QPrinter
-    from PyQt6.QtWidgets import (
-        QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox,
-        QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-        QLineEdit, QMessageBox, QPushButton, QRadioButton, QStyledItemDelegate,
-        QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QMenu,
-        QInputDialog,
-    )
-    from PyQt6.QtGui import QAction, QKeySequence
+from PySide6.QtCore import QObject, Signal, Slot, Qt, QEvent, QTimer, QThread
+from PySide6.QtGui import QAction, QKeySequence, QPageSize, QTextDocument, QColor, QShortcut
+from PySide6.QtPrintSupport import QPrintDialog, QPrinter
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QButtonGroup, QComboBox, QCompleter, QDialog, QDialogButtonBox,
+    QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QLineEdit, QMessageBox, QPushButton, QRadioButton, QStyledItemDelegate,
+    QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QMenu, QAbstractSpinBox, QDoubleSpinBox,
+    QInputDialog, QProgressBar,
+)
+from PySide6.QtWidgets import QGraphicsDropShadowEffect
 
 from utils.auto_select_inputs import enable_auto_select, install_numeric_input_auto_select
 from utils.hardware_manager import HardwareManager
 from utils.payment_breakdown import resolve_payment_breakdown
 from utils.printer import SuperPOSPrinter
+from utils.smart_search import SmartSearchEngine
+from utils.invoice_snapshot import create_invoice_snapshot, get_invoice_snapshot_for_reprint
+from services.whatsapp_service import WhatsAppDispatchWorker, format_pakistan_phone
+from services.voice_service import VoiceCommandThread
 from sound_service import play_sale_complete_sound
+from database.db_manager import DatabaseManager, get_shop_metadata
+from services.calculator import calculate_cart_payload
 
 
 WALK_IN_ID = 0
@@ -64,18 +60,51 @@ HEADERS = ("Barcode", "Item Name", "Unit Price", "Quantity", "Discount %", "Tota
 
 def _format_whatsapp_phone_number(phone: Any) -> str | None:
     """Normalize a local phone number to the WhatsApp format used by wa.me."""
-    if phone is None:
-        return None
-    digits = "".join(ch for ch in str(phone) if ch.isdigit())
-    if not digits:
-        return None
-    if len(digits) == 10 and digits.startswith("3"):
-        return f"92{digits}"
-    if len(digits) == 11 and digits.startswith("03"):
-        return f"92{digits[1:]}"
-    if len(digits) == 12 and digits.startswith("923"):
-        return digits
-    return None
+    return format_pakistan_phone(phone)
+
+
+def _display_whatsapp_phone(phone: Any) -> str:
+    """Return a friendly display number for user-facing status messages."""
+    normalized = _format_whatsapp_phone_number(phone)
+    if not normalized:
+        return str(phone).strip() if phone else "No number"
+    return f"+{normalized}" if not normalized.startswith("+") else normalized
+
+
+def build_invoice_whatsapp_message(
+    customer_name: str,
+    invoice_no: str,
+    date_time: str | None,
+    shop_name: str,
+    total_bill: float,
+    paid_amount: float,
+    new_khata_balance: float,
+    items_summary: str = "",
+) -> str:
+    """Build a readable invoice summary message for dispatch over WhatsApp."""
+    display_name = (customer_name or "Customer").strip() or "Customer"
+    shop_label = (shop_name or get_shop_metadata().get("shop_name") or "Business Name").strip() or "Business Name"
+    timestamp = date_time or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return (
+        "Assalam-o-Alaikum {customer_name},\n"
+        "{shop_name}\n"
+        "📄 Invoice #: {invoice_no}\n"
+        "🕒 Date/Time: {date_time}\n"
+        "🛍️ Items: {items_summary}\n"
+        "💰 Total Bill: Rs. {total_bill}\n"
+        "💵 Paid Amount: Rs. {paid_amount}\n"
+        "📊 New Khata Balance: Rs. {new_khata_balance}\n"
+        "Thank you for shopping with us!"
+    ).format(
+        customer_name=display_name,
+        shop_name=shop_label,
+        invoice_no=invoice_no,
+        date_time=timestamp,
+        items_summary=items_summary or "See printed invoice",
+        total_bill=f"{float(total_bill or 0.0):,.2f}",
+        paid_amount=f"{float(paid_amount or 0.0):,.2f}",
+        new_khata_balance=f"{float(new_khata_balance or 0.0):,.2f}",
+    )
 
 
 class AutoWhatsAppWorker(QObject):
@@ -96,8 +125,8 @@ class AutoWhatsAppWorker(QObject):
             if not formatted_phone:
                 return
             message = (
-                f"Muhtaram {self.customer_name}, Super Stationers se aap ki aaj ki khareedari: "
-                f"Rs. {self.bill_amount:,.0f}. Kul Naya Baqaya: Rs. {self.total_balance:,.0f}. Shukriya!"
+                f"Muhtaram {self.customer_name}, aaj ki khareedari: Rs. {self.bill_amount:,.0f}. "
+                f"Kul Naya Baqaya: Rs. {self.total_balance:,.0f}. Shukriya!"
             )
             url = f"https://web.whatsapp.com/send?phone={formatted_phone}&text={urllib.parse.quote(message)}"
             webbrowser.open(url, new=2, autoraise=False)
@@ -197,6 +226,58 @@ class DiscountNavigationTable(QTableWidget):
             self.parent_window.remove_selected_cart_item()
 
 
+class VoiceOrderReviewDialog(QDialog):
+    """Let the cashier resolve ambiguous voice queries before cart insertion."""
+
+    def __init__(self, matches: list[dict[str, Any]], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Review Voice Order")
+        self.setMinimumSize(680, 360)
+        self.setStyleSheet(
+            "QDialog { background: #F8FAFC; } QLabel#badge { color: #0E7490; "
+            "background: #CFFAFE; padding: 6px 10px; border-radius: 5px; font-weight: 700; } "
+            "QTableWidget { background: #FFFFFF; border: 1px solid #CBD5E1; }"
+        )
+        layout = QVBoxLayout(self)
+        heading = QLabel("Voice Order Review")
+        heading.setStyleSheet("font-size: 20px; font-weight: 700; color: #0F172A;")
+        layout.addWidget(heading)
+        layout.addWidget(QLabel("Choose the product that matches each spoken query."))
+
+        self.table = QTableWidget(len(matches), 3)
+        self.table.setHorizontalHeaderLabels(("Spoken Query", "Matched Product", "Quantity"))
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._rows = matches
+        for row, entry in enumerate(matches):
+            query_item = QTableWidgetItem(str(entry["query"]))
+            query_item.setData(Qt.ItemDataRole.UserRole, entry["query"])
+            self.table.setItem(row, 0, query_item)
+            selector = QComboBox()
+            for product in entry["matches"]:
+                selector.addItem(str(product["name"]), product)
+            self.table.setCellWidget(row, 1, selector)
+            self.table.setItem(row, 2, QTableWidgetItem(f"{float(entry['quantity']):g}"))
+        layout.addWidget(self.table, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        confirm = buttons.addButton("Confirm & Add to Cart", QDialogButtonBox.ButtonRole.AcceptRole)
+        confirm.setStyleSheet("background: #0891B2; color: white; padding: 9px 16px; font-weight: 700;")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def selected_items(self) -> list[tuple[Any, float]]:
+        selected = []
+        for row, entry in enumerate(self._rows):
+            selector = self.table.cellWidget(row, 1)
+            product = selector.currentData()
+            selected.append((product, float(entry["quantity"])))
+        return selected
+
+
 class SalesWindow(QWidget):
     """A complete counter screen with simple, transaction-safe SQLite writes."""
 
@@ -207,12 +288,20 @@ class SalesWindow(QWidget):
         self.printer = SuperPOSPrinter(parent=self)
         self.hw_manager = HardwareManager()
         if database is None:
-            database = get_resource_path("super_pos.db")
+            database = DB_PATH
         self.connection = database if isinstance(database, sqlite3.Connection) else sqlite3.connect(str(database))
         self.connection.row_factory = sqlite3.Row
         self.connection.create_function("ACRONYM", 1, lambda s: "" if s is None else "".join(w[0].lower() for w in str(s).split() if w))
+        self.db_manager = DatabaseManager(self.connection)
+        self.db = self.db_manager
+        self.db_manager.ensure_customer_balance_columns()
+        threading.Thread(target=self.db_manager.get_voice_catalog_context, daemon=True).start()
         self._editing_cart = False
+        self.voice_thread = None
+        self.voice_worker = None
+        self.voice_qthread = None
         self._ensure_schema()
+        self._refresh_product_cache()
         self._build_ui()
         self.barcode_buffer = ""
         self.last_key_time = datetime.now()
@@ -221,10 +310,27 @@ class SalesWindow(QWidget):
         self.barcode_submit_timer.timeout.connect(self._auto_submit_barcode)
         QApplication.instance().installEventFilter(self)
         self.load_customers()
+        self._apply_default_bill_state()
         self.barcode_input.setFocus()
 
     # ==================== HOLD BILL / PARK SALE FUNCTIONALITY ====================
     
+    def _apply_default_bill_state(self) -> None:
+        """Reset the sales form to the default billing state for a new bill."""
+        self.retail_radio.setChecked(True)
+        self.customer_type_combo.blockSignals(True)
+        self.customer_type_combo.setCurrentIndex(0)
+        self.customer_type_combo.blockSignals(False)
+        self.walk_in_name_input.clear()
+        self.khata_customer_combo.blockSignals(True)
+        self.khata_customer_combo.setCurrentIndex(-1)
+        if self.khata_customer_combo.lineEdit() is not None:
+            self.khata_customer_combo.lineEdit().clear()
+        self.khata_customer_combo.blockSignals(False)
+        self._customer_type_changed(0)
+        self._refresh_khata_warning()
+        self.update_totals()
+
     def _create_shortcut(self, key: Qt.Key, slot) -> QAction:
         """Create a keyboard shortcut action."""
         action = QAction(self)
@@ -276,16 +382,29 @@ class SalesWindow(QWidget):
             discount_item = self.cart.item(row, 4)
             discount_pct = float(discount_item.text().replace("%", "")) if discount_item else 0.0
             total = self._number(self.cart.item(row, 5))
-            barcode_item = self.cart.item(row, 6)
+            barcode_item = self.cart.item(row, 0)
             barcode = barcode_item.text() if barcode_item else ""
+            product = self.connection.execute(
+                "SELECT * FROM products WHERE id = ?", (product_id,)
+            ).fetchone() if product_id else None
+            cost_price = 0.0
+            if product:
+                cost_price = float(
+                    (product["cost_price"] if "cost_price" in product.keys() else None)
+                    or (product["buy_price"] if "buy_price" in product.keys() else 0.0)
+                    or 0.0
+                )
             
             cart_items.append({
                 'product_id': product_id,
                 'name': name_item,
+                'cost_price': cost_price,
                 'qty': qty,
+                'quantity': qty,
                 'price': price,
                 'discount_percent': discount_pct,
                 'total': total,
+                'subtotal': total,
                 'barcode': barcode,
             })
             total_items += qty
@@ -357,16 +476,17 @@ class SalesWindow(QWidget):
             
             # Add items from held bill
             for item_data in cart_items:
-                product_id = item_data.get('product_id')
-                if product_id:
-                    product = self.connection.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
-                    if product:
-                        self.add_product(product, item_data.get('qty', 1))
-                        # Apply discount if it exists
-                        if item_data.get('discount_percent', 0) > 0:
-                            last_row = self.cart.rowCount() - 1
-                            self.cart.item(last_row, 4).setText(f"{item_data['discount_percent']:.1f}%")
-                            self.recalculate_row(self.cart.item(last_row, 4))
+                row = self.cart.rowCount()
+                self.cart.insertRow(row)
+                quantity = float(item_data.get("quantity", item_data.get("qty", 1)) or 1)
+                price = float(item_data.get("price", 0.0) or 0.0)
+                subtotal = float(item_data.get("subtotal", item_data.get("total", price * quantity)) or 0.0)
+                self._set_item(row, 0, item_data.get("barcode", ""), item_data.get("product_id"))
+                self._set_item(row, 1, item_data.get("name", "Custom Item"))
+                self._set_item(row, 2, price)
+                self._set_item(row, 3, quantity)
+                self._set_item(row, 4, f"{float(item_data.get('discount_percent', 0) or 0):g}%", editable=False)
+                self._set_item(row, 5, subtotal, editable=False)
             
             self.update_totals()
             QMessageBox.information(self, "Bill Restored", "Held bill has been restored to the cart.")
@@ -379,6 +499,9 @@ class SalesWindow(QWidget):
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
+        if self.voice_qthread is not None and self.voice_qthread.isRunning():
+            self.voice_qthread.quit()
+            self.voice_qthread.wait()
         connection = getattr(self, "connection", None)
         if connection is not None:
             try:
@@ -442,6 +565,7 @@ class SalesWindow(QWidget):
                 customer_name TEXT,
                 is_khata INTEGER NOT NULL DEFAULT 0, billing_mode TEXT NOT NULL,
                 gross_total REAL NOT NULL, cart_discount REAL NOT NULL, net_total REAL NOT NULL,
+                total_amount REAL NOT NULL DEFAULT 0,
                 printed_format TEXT NOT NULL, created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS sale_items (
@@ -470,6 +594,9 @@ class SalesWindow(QWidget):
             cursor.execute("ALTER TABLE sales ADD COLUMN paid_amount REAL DEFAULT 0")
         if "credit_amount" not in sales_columns:
             cursor.execute("ALTER TABLE sales ADD COLUMN credit_amount REAL DEFAULT 0")
+        if "total_amount" not in sales_columns:
+            cursor.execute("ALTER TABLE sales ADD COLUMN total_amount REAL NOT NULL DEFAULT 0")
+            cursor.execute("UPDATE sales SET total_amount = COALESCE(net_total, gross_total, 0) WHERE total_amount IS NULL OR total_amount = 0")
 
         product_columns = {row["name"] for row in cursor.execute("PRAGMA table_info(products)")}
         if "buy_price" not in product_columns:
@@ -486,6 +613,8 @@ class SalesWindow(QWidget):
         customer_columns = {row["name"] for row in cursor.execute("PRAGMA table_info(customers)")}
         if "prefix_code" not in customer_columns:
             cursor.execute("ALTER TABLE customers ADD COLUMN prefix_code TEXT")
+        if "opening_balance" not in customer_columns:
+            cursor.execute("ALTER TABLE customers ADD COLUMN opening_balance REAL NOT NULL DEFAULT 0")
         if "current_balance" not in customer_columns:
             cursor.execute("ALTER TABLE customers ADD COLUMN current_balance REAL NOT NULL DEFAULT 0")
         if "balance" not in customer_columns:
@@ -500,7 +629,8 @@ class SalesWindow(QWidget):
 
     # ------------------------------- interface ------------------------------
     def _build_ui(self) -> None:
-        self.setWindowTitle("Sales & Billing Counter | Super Stationers & Sports")
+        shop_name = str(get_shop_metadata().get("shop_name") or "Business Name")
+        self.setWindowTitle(f"Sales & Billing Counter | {shop_name}")
         self.setMinimumSize(1050, 680)
         self.setStyleSheet("""
             QWidget { background:#F8FAFC; color:#1E293B; font-family:'Segoe UI'; font-size:13px; }
@@ -520,42 +650,66 @@ class SalesWindow(QWidget):
             QRadioButton { spacing:6px; } QRadioButton::indicator:checked { background:#2563EB; border:2px solid #2563EB; border-radius:7px; }
         """)
         root = QVBoxLayout(self); root.setContentsMargins(18, 16, 18, 18); root.setSpacing(12)
-        title = QLabel("SALES & BILLING COUNTER  //  SUPER STATIONERS & SPORTS"); title.setObjectName("title"); root.addWidget(title)
+        title = QLabel(f"SALES & BILLING COUNTER  //  {str(get_shop_metadata().get('shop_name') or 'BUSINESS NAME').upper()}"); title.setObjectName("title"); root.addWidget(title)
 
         controls = QFrame(); controls.setObjectName("panel"); grid = QGridLayout(controls); grid.setContentsMargins(14, 12, 14, 12)
         self.barcode_input = QLineEdit(); self.barcode_input.setPlaceholderText("Fast barcode scan — scan a barcode to add")
         self.barcode_input.returnPressed.connect(self.add_barcode)
         self.barcode_input.textChanged.connect(self._on_barcode_text_changed)
         self.search_input = QLineEdit(); self.search_input.setPlaceholderText("Search item by name or barcode…")
-        self.search_input.textChanged.connect(self.update_search_results)
+        self.search_input.textChanged.connect(self._on_search_text_changed)
         self.search_results = QComboBox(); self.search_results.setMinimumWidth(260); self.search_results.activated.connect(self.add_selected_search_item)
+        self.btn_voice_order = QPushButton("🎙️ Voice Order (F5)")
+        self.btn_voice_order.setCheckable(True)
+        self.btn_voice_order.clicked.connect(self.toggle_voice_listening)
+        self.voice_status_label = QLabel("")
+        self.voice_status_label.setStyleSheet("color: #2563EB; font-weight: 700;")
+        self.voice_meter = QProgressBar()
+        self.voice_meter.setRange(0, 100)
+        self.voice_meter.setValue(0)
+        self.voice_meter.setTextVisible(False)
+        self.voice_meter.setMaximumWidth(110)
+        self.voice_meter.setVisible(False)
+        self.voice_meter.setStyleSheet(
+            "QProgressBar { background: #E2E8F0; border: 1px solid #94A3B8; border-radius: 4px; }"
+            "QProgressBar::chunk { background: #06B6D4; border-radius: 3px; }"
+        )
+        self.voice_pulse_timer = QTimer(self)
+        self.voice_pulse_timer.setInterval(450)
+        self.voice_pulse_timer.timeout.connect(self._pulse_voice_button)
+        self._voice_pulse_on = False
         self.retail_radio, self.wholesale_radio = QRadioButton("Retail"), QRadioButton("Wholesale")
-        self.retail_radio.setChecked(True); self.mode_group = QButtonGroup(self); self.mode_group.addButton(self.retail_radio); self.mode_group.addButton(self.wholesale_radio)
+        self.retail_radio.setChecked(True)
+        self.mode_group = QButtonGroup(self); self.mode_group.addButton(self.retail_radio); self.mode_group.addButton(self.wholesale_radio)
         self.retail_radio.toggled.connect(self._billing_mode_changed)
         self.customer_type_combo = QComboBox()
         self.customer_type_combo.addItem("Walk-in Customer", False)
         self.customer_type_combo.addItem("Khata Customer", True)
+        self.customer_type_combo.setCurrentIndex(0)  # Default to walk-in customer
         self.customer_type_combo.currentIndexChanged.connect(self._customer_type_changed)
         self.walk_in_name_input = QLineEdit(); self.walk_in_name_input.setPlaceholderText("Enter walk-in customer's name")
-        self.khata_customer_combo = QComboBox(); self.khata_customer_combo.setPlaceholderText("Select Khata account")
+        self.khata_customer_combo = QComboBox(); self.khata_customer_combo.setPlaceholderText("Search or Type Customer Name...")
         self.khata_customer_combo.setEditable(True)
         self.khata_customer_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        completer = self.khata_customer_combo.completer()
-        if completer is not None:
-            completer.setFilterMode(Qt.MatchFlag.MatchContains)
-            completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        # Install focus event handler for auto-clear and auto-select on focus
+        self.khata_customer_combo.focusInEvent = lambda event: self._on_khata_combo_focus_in(event)
+        self.khata_customer_combo.lineEdit().returnPressed.connect(self._commit_khata_customer_selection)
+        # Smart QCompleter with MatchContains mode for instant substring/partial name search
+        self._setup_khata_completer()
         self.lbl_khata_warning = QLabel("")
         self.lbl_khata_warning.setVisible(False)
         self.lbl_khata_warning.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Connect to handle instant customer selection (Enter/Click) + auto-focus to barcode
+        self.khata_customer_combo.currentIndexChanged.connect(self._on_khata_customer_selected)
         self.khata_customer_combo.currentIndexChanged.connect(self._refresh_khata_warning)
         self.customer_type_combo.currentIndexChanged.connect(self._refresh_khata_warning)
         customer_layout = QVBoxLayout(); customer_layout.setContentsMargins(0, 0, 0, 0); customer_layout.setSpacing(4)
         customer_layout.addWidget(self.customer_type_combo); customer_layout.addWidget(self.walk_in_name_input); customer_layout.addWidget(self.khata_customer_combo); customer_layout.addWidget(self.lbl_khata_warning)
         grid.addWidget(QLabel("FAST BARCODE"), 0, 0); grid.addWidget(self.barcode_input, 1, 0)
-        grid.addWidget(QLabel("SMART LIVE SEARCH"), 0, 1); grid.addWidget(self.search_input, 1, 1); grid.addWidget(self.search_results, 1, 2)
+        grid.addWidget(QLabel("SMART LIVE SEARCH"), 0, 1); grid.addWidget(self.search_input, 1, 1); grid.addWidget(self.search_results, 1, 2); grid.addWidget(self.btn_voice_order, 1, 3); grid.addWidget(self.voice_meter, 1, 4); grid.addWidget(self.voice_status_label, 0, 3, 1, 2)
         modes = QHBoxLayout(); modes.addWidget(self.retail_radio); modes.addWidget(self.wholesale_radio); modes.addStretch()
-        grid.addWidget(QLabel("BILLING MODE"), 0, 3); grid.addLayout(modes, 1, 3)
-        grid.addWidget(QLabel("CUSTOMER / KHATA"), 0, 4); grid.addLayout(customer_layout, 1, 4)
+        grid.addWidget(QLabel("BILLING MODE"), 0, 5); grid.addLayout(modes, 1, 5)
+        grid.addWidget(QLabel("CUSTOMER / KHATA"), 0, 6); grid.addLayout(customer_layout, 1, 6)
         root.addWidget(controls)
 
         toolbar = QHBoxLayout(); remove = QPushButton("Remove Selected Row"); remove.setObjectName("danger"); remove.clicked.connect(self.remove_selected_cart_item)
@@ -563,6 +717,26 @@ class SalesWindow(QWidget):
         self.btn_hold_bill = QPushButton("💾 Hold Bill (F6)"); self.btn_hold_bill.clicked.connect(self.hold_bill)
         self.btn_held_bills = QPushButton("📋 Held Bills (0)"); self.btn_held_bills.clicked.connect(self.show_held_bills_dialog)
         toolbar.addWidget(remove); toolbar.addWidget(custom_item); toolbar.addWidget(self.btn_hold_bill); toolbar.addWidget(self.btn_held_bills); toolbar.addStretch(); root.addLayout(toolbar)
+        self.voice_badge = QFrame()
+        self.voice_badge.setObjectName("voice_badge")
+        self.voice_badge.setStyleSheet(self._voice_badge_style(False))
+        badge_shadow = QGraphicsDropShadowEffect(self)
+        badge_shadow.setBlurRadius(14)
+        badge_shadow.setOffset(0, 3)
+        badge_shadow.setColor(QColor(15, 23, 42, 90))
+        self.voice_badge.setGraphicsEffect(badge_shadow)
+        badge_layout = QHBoxLayout(self.voice_badge)
+        badge_layout.setContentsMargins(12, 6, 12, 6)
+        self.lbl_badge_icon = QLabel("🔄")
+        self.lbl_badge_text = QLabel("")
+        badge_layout.addWidget(self.lbl_badge_icon)
+        badge_layout.addWidget(self.lbl_badge_text, 1)
+        self.voice_badge.setVisible(False)
+        root.addWidget(self.voice_badge)
+        self._voice_badge_pulse_on = False
+        self._voice_badge_pulse_timer = QTimer(self)
+        self._voice_badge_pulse_timer.setInterval(450)
+        self._voice_badge_pulse_timer.timeout.connect(self._pulse_voice_badge)
         self.cart = DiscountNavigationTable(0, len(HEADERS), parent_window=self)
         self.cart.setHorizontalHeaderLabels(HEADERS)
         self.cart.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
@@ -595,7 +769,13 @@ class SalesWindow(QWidget):
         self.addAction(self._create_shortcut(Qt.Key.Key_F7, self.show_held_bills_dialog))
         self.addAction(self._create_shortcut_sequence("Ctrl+Return", lambda: self.checkout("thermal")))
         self.addAction(self._create_shortcut_sequence("Ctrl+Enter", lambda: self.checkout("thermal")))
-        self.addAction(self._create_shortcut_sequence("F5", lambda: self.checkout("thermal")))
+        self.addAction(self._create_shortcut_sequence("F5", self.toggle_voice_listening))
+        self.shortcut_print_a5 = QShortcut(QKeySequence("Ctrl+P"), self)
+        self.shortcut_print_a5.activated.connect(lambda: self.checkout("a5"))
+        self.shortcut_search_by_name = QShortcut(QKeySequence("Ctrl+S"), self)
+        self.shortcut_search_by_name.activated.connect(self._focus_search_input)
+        self.shortcut_focus_khata = QShortcut(QKeySequence("Ctrl+K"), self)
+        self.shortcut_focus_khata.activated.connect(self._focus_khata_customer)
 
         self.activateWindow()
         self.barcode_input.setFocus()
@@ -603,13 +783,277 @@ class SalesWindow(QWidget):
         # Update held bills counter
         self._update_held_bills_count()
 
+    def _focus_search_input(self) -> None:
+        """Focus and select the product search field for immediate replacement."""
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+
+    def _focus_khata_customer(self) -> None:
+        """Focus and select the editable Khata customer field."""
+        self.khata_customer_combo.setFocus()
+        line_edit = self.khata_customer_combo.lineEdit()
+        if line_edit is not None:
+            line_edit.selectAll()
+
     # ----------------------------- cart functions ----------------------------
+    def toggle_voice_listening(self) -> None:
+        """Toggle manual voice capture and processing."""
+        if self.voice_thread is not None:
+            self.btn_voice_order.setText("⚡ AI Processing...")
+            self.btn_voice_order.setEnabled(False)
+            self.voice_status_label.setText("Converting speech to text...")
+            self.voice_thread.stop_and_process()
+            return
+
+        previous_thread = self.voice_qthread
+        previous_worker = self.voice_worker
+        if previous_thread is not None and previous_thread.isRunning():
+            if previous_worker is not None:
+                try:
+                    previous_worker.finished.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+            previous_thread.quit()
+            previous_thread.wait()
+        if previous_worker is not None:
+            previous_worker.deleteLater()
+        if previous_thread is not None:
+            previous_thread.deleteLater()
+        self.voice_worker = None
+        self.voice_thread = None
+        self.voice_qthread = None
+
+        api_key = str(self.db.get_setting("gemini_api_key", "") or "").strip()
+        if not api_key:
+            api_key = str(self.db.get_setting("ai_api_key", "") or "").strip()
+        if not api_key:
+            self.btn_voice_order.setChecked(False)
+            QMessageBox.warning(
+                self,
+                "API Key Missing",
+                "Gemini API key nahi mili. Barah-e-karam Settings -> AI Tab mein ja kar apni API key save karein.",
+            )
+            return
+
+        # Stage 1: Mic initialization (amber/orange "waiting" state)
+        self.btn_voice_order.setChecked(True)
+        self.btn_voice_order.setText("⏳ Mic ON ho raha hai...")
+        self.btn_voice_order.setEnabled(False)
+        self.btn_voice_order.setStyleSheet("QPushButton { background-color: #d97706; color: white; border-radius: 6px; padding: 8px; font-weight: 700; }")
+        self.voice_status_label.setText("⏳ Initializing mic...")
+        self.voice_meter.setValue(0)
+        self.voice_meter.setVisible(False)  # Hidden until mic_ready
+        
+        self.voice_qthread = QThread(self)
+        self.voice_worker = VoiceCommandThread(
+            gemini_api_key=api_key,
+            catalog_context=self.db.get_voice_catalog_context(),
+        )
+        self.voice_thread = self.voice_worker
+        self.voice_worker.moveToThread(self.voice_qthread)
+        
+        # Connect hardware-ready signal for Stage 2 activation
+        self.voice_thread.mic_ready.connect(self._on_mic_ready)
+        
+        self.voice_thread.status_changed.connect(self._on_voice_status_changed)
+        self.voice_thread.audio_level_changed.connect(self.voice_meter.setValue)
+        self.voice_thread.commands_detected.connect(
+            self._handle_voice_cart_dispatch,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self.voice_thread.error_occurred.connect(self._on_voice_error)
+        self.voice_worker.finished.connect(self._voice_listening_finished)
+        self.voice_worker.finished.connect(self._on_voice_worker_finished)
+        self.voice_qthread.finished.connect(self._cleanup_voice_worker)
+        self.voice_qthread.finished.connect(self.voice_worker.deleteLater)
+        self.voice_qthread.started.connect(self.voice_worker.start_recording)
+        self.voice_qthread.start()
+
+    def _on_mic_ready(self) -> None:
+        """Stage 2: Mic is actively recording; enable full voice UI."""
+        # Play system chime for immediate feedback
+        QApplication.beep()
+        
+        # Re-enable button for stop control
+        self.btn_voice_order.setEnabled(True)
+        self.btn_voice_order.setText("⏹️ AB BOLEN (Stop - F5)")
+        # Pulsing red border for active recording
+        self.btn_voice_order.setStyleSheet("QPushButton { background-color: #dc2626; color: white; border: 2px solid #dc2626; border-radius: 6px; padding: 8px; font-weight: 700; }")
+        
+        # Green banner showing mic is ready
+        self.voice_status_label.setText("🟢 Ab bolein... (Mic tayar hai)")
+        self.voice_status_label.setStyleSheet("color: #16a34a; font-weight: 700; background-color: #dcfce7; padding: 4px 8px; border-radius: 4px;")
+        
+        # Activate audio meter visualization
+        self.voice_meter.setVisible(True)
+        self.voice_pulse_timer.start()
+
+    def _on_voice_status_changed(self, status: str) -> None:
+        self.voice_status_label.setText(status)
+
+    def _on_voice_error(self, message: str) -> None:
+        self.voice_status_label.setText(f"Voice error: {message}")
+        QApplication.beep()
+
+    def _voice_listening_finished(self) -> None:
+        self.voice_pulse_timer.stop()
+        self.btn_voice_order.setStyleSheet("")
+        self.btn_voice_order.setChecked(False)
+        self.btn_voice_order.setText("🎙️ Voice Order (F5)")
+        self.btn_voice_order.setEnabled(True)
+        self.voice_status_label.setStyleSheet("color: #2563EB; font-weight: 700;")  # Reset to default blue
+        self.voice_meter.setValue(0)
+        self.voice_meter.setVisible(False)
+
+    def _on_voice_worker_finished(self) -> None:
+        """Stop the hosting thread after the worker has fully returned from run logic."""
+        if self.voice_qthread is not None:
+            self.voice_qthread.quit()
+
+    def _cleanup_voice_worker(self) -> None:
+        """Clear ownership only after the worker thread has stopped."""
+        thread = self.voice_qthread
+        self.voice_worker = None
+        self.voice_thread = None
+        self.voice_qthread = None
+        if thread is not None:
+            thread.deleteLater()
+
+    def _pulse_voice_button(self) -> None:
+        self._voice_pulse_on = not self._voice_pulse_on
+        border = "#DC2626" if self._voice_pulse_on else "#FCA5A5"
+        self.btn_voice_order.setStyleSheet(f"QPushButton {{ border: 2px solid {border}; }}")
+
+    def _pulse_voice_badge(self) -> None:
+        self._voice_badge_pulse_on = not self._voice_badge_pulse_on
+        self.lbl_badge_icon.setText("⚡" if self._voice_badge_pulse_on else "🔄")
+
+    def _handle_voice_cart_dispatch(self, data: dict) -> None:
+        """Queue voice items for visible, sequential cart insertion."""
+        print(">>> [VOICE STEP 1] Payload Received:", data)
+        entries = data.get("items")
+        if not isinstance(entries, list) or not entries:
+            self.voice_status_label.setText("⚠️ Koi product samajh nahi aayi")
+            QMessageBox.information(self, "Voice Order", "Koi product samajh nahi aayi. Barah-e-karam dobara bolein.")
+            return
+
+        if getattr(self, "_voice_timer", None) is not None:
+            self._voice_timer.stop()
+        self._pending_voice_items = entries
+        self._voice_item_idx = 0
+        self._voice_added_count = 0
+        self._voice_unmatched = []
+        self.voice_badge.setStyleSheet(self._voice_badge_style(False))
+        self.voice_badge.setVisible(True)
+        self._voice_badge_pulse_timer.start()
+        self._voice_timer = QTimer(self)
+        self._voice_timer.setInterval(60)
+        self._voice_timer.timeout.connect(self._process_next_voice_item)
+        self._voice_timer.start()
+
+    @staticmethod
+    def _voice_badge_style(success: bool = False) -> str:
+        color = "#16a34a" if success else "#38bdf8"
+        return (
+            f"QFrame#voice_badge {{ background-color: #0f172a; color: {color}; "
+            f"border: 1px solid {color}; border-radius: 10px; padding: 6px 12px; }}"
+            f"QLabel {{ color: {color}; font-weight: 700; }}"
+        )
+
+    def _process_next_voice_item(self) -> None:
+        total = len(self._pending_voice_items)
+        if self._voice_item_idx >= total:
+            self._finish_voice_batch(total)
+            return
+
+        entry = self._pending_voice_items[self._voice_item_idx]
+        query = str(entry.get("item_query", "") or entry.get("matched_name", "") or entry.get("exact_name", "")).strip()
+        try:
+            quantity = float(entry.get("quantity", 1.0))
+        except (TypeError, ValueError):
+            quantity = 1.0
+        display_name = str(entry.get("matched_name") or entry.get("exact_name") or query or "Unknown item")
+        self.lbl_badge_text.setText(f"⚡ Adding {self._voice_item_idx + 1}/{total}: {display_name} (Qty: {quantity:g})")
+
+        try:
+            product_id = entry.get("product_id")
+            product = None
+            if product_id is not None:
+                product_row = self.db.connection.execute("SELECT * FROM products WHERE id = ?", (int(product_id),)).fetchone()
+                if product_row:
+                    product = dict(product_row)
+            if product is None and query:
+                matches = self.db.search_products_fuzzy_match(query, limit=5, min_score=0.50)
+                if len(matches) == 1:
+                    product = dict(matches[0])
+                elif len(matches) > 1:
+                    dialog = VoiceOrderReviewDialog([{"query": query, "quantity": quantity, "matches": matches}], self)
+                    if dialog.exec() == QDialog.DialogCode.Accepted:
+                        selected = dialog.selected_items()
+                        product = dict(selected[0][0]) if selected else None
+            if product is None:
+                self._voice_unmatched.append(query or display_name)
+            else:
+                product.setdefault("id", product.get("product_id"))
+                product.setdefault("name", query)
+                product.setdefault("barcode", "")
+                product.setdefault("retail_price", product.get("price", 0.0))
+                product.setdefault("stock_quantity", product.get("stock", 0.0))
+                product.setdefault("wholesale_price", product.get("retail_price", 0.0))
+                self._add_product_to_cart(product, qty=quantity)
+                self._voice_added_count += 1
+                self.cart.scrollToBottom()
+        except Exception as exc:
+            traceback.print_exc()
+            self._voice_unmatched.append(query or display_name)
+
+        self._voice_item_idx += 1
+        if self._voice_item_idx >= total:
+            self._finish_voice_batch(total)
+
+    def _finish_voice_batch(self, total: int) -> None:
+        if self._voice_timer is not None:
+            self._voice_timer.stop()
+        self._voice_badge_pulse_timer.stop()
+        self._recalculate_sales_totals()
+        self.cart.update()
+        self.cart.viewport().update()
+        QApplication.beep()
+        self.voice_badge.setStyleSheet(self._voice_badge_style(True))
+        self.lbl_badge_text.setText(f"✅ All {total} items added to cart!")
+        QTimer.singleShot(3500, self.voice_badge.hide)
+        if self._voice_unmatched:
+            QMessageBox.information(
+                self,
+                "Voice Order - Summary",
+                f"✅ {self._voice_added_count} items added.\n\n⚠️ Not found:\n• {chr(10).join(self._voice_unmatched)}",
+            )
+
+    def _on_voice_commands_detected(self, data: dict) -> None:
+        """Backward-compatible alias for older voice worker connections."""
+        self._handle_voice_cart_dispatch(data)
+
+    def add_product_to_cart(self, product: Any, qty: float = 1.0) -> None:
+        """Dispatch a voice result through the normal cart insertion path."""
+        self.add_product(product, quantity=qty)
+
+    def _add_product_to_cart(self, product: Any, qty: float = 1.0) -> None:
+        self.add_product_to_cart(product, qty=qty)
+
     def price_column(self) -> str: return "retail_price"
 
     def _wholesale_discount_percent(self, retail_price: float, wholesale_price: float) -> float:
-        if retail_price > 0:
-            return max(0.0, ((retail_price - wholesale_price) / retail_price) * 100)
+        if retail_price > 0 and wholesale_price > 0 and retail_price >= wholesale_price:
+            return round(((retail_price - wholesale_price) / retail_price) * 100, 2)
         return 0.0
+
+    def _product_discount_percent(self, product: Any, retail_price: float, wholesale_price: float) -> float:
+        """Use a saved product percentage when available, otherwise derive it."""
+        keys = product.keys() if hasattr(product, "keys") else ()
+        for key in ("discount_percent", "discount_pct", "disc_pct"):
+            if key in keys and product[key] not in (None, ""):
+                return round(max(0.0, float(product[key])), 2)
+        return self._wholesale_discount_percent(retail_price, wholesale_price)
 
     def _is_stationery_category(self, category: str | None) -> bool:
         return str(category or "").strip().lower() == "stationery"
@@ -660,34 +1104,27 @@ class SalesWindow(QWidget):
         finally:
             self.cart.blockSignals(False)
 
-    def _billing_mode_changed(self) -> None:
+    def _billing_mode_changed(self, _checked: bool = False) -> None:
         wholesale = self.wholesale_radio.isChecked()
-        self.cart.setColumnHidden(4, not wholesale)
-        self.retail_bill_discount_input.setVisible(not wholesale)
+        self.cart.setColumnHidden(4, False)
+        self.retail_bill_discount_input.setVisible(True)
         self._editing_cart = True
         for row in range(self.cart.rowCount()):
-            if self._is_stationery_row(row):
-                self._enforce_stationery_row(row)
+            product_id = self.cart.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            if product_id is not None:
+                product = self.connection.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
+                if product:
+                    retail_price = float(product['retail_price'])
+                    wholesale_price = float(product['wholesale_price'])
+                    discount_percent = self._product_discount_percent(product, retail_price, wholesale_price) if wholesale else 0.0
+                    self._set_item(row, 2, retail_price)
+                    self._set_item(row, 4, f"{discount_percent:g}%", editable=True)
             else:
-                product_id = self.cart.item(row, 0).data(Qt.ItemDataRole.UserRole)
-                if product_id is not None:
-                    product = self.connection.execute("SELECT retail_price, wholesale_price FROM products WHERE id=?", (product_id,)).fetchone()
-                    if product:
-                        retail_price = float(product['retail_price'])
-                        self._set_item(row, 2, retail_price)
-                        if wholesale:
-                            wholesale_price = float(product['wholesale_price'])
-                            discount_percent = self._wholesale_discount_percent(retail_price, wholesale_price)
-                            self._set_item(row, 4, f"{discount_percent:g}%", editable=True)
-                        else:
-                            self._set_item(row, 4, "0%", editable=False)
-                else:
-                    if not wholesale:
-                        self._set_item(row, 4, "0%")
+                self._set_item(row, 4, "0%", editable=True)
             discount_item = self.cart.item(row, 4)
             if discount_item:
                 flags = discount_item.flags()
-                discount_item.setFlags(flags | Qt.ItemFlag.ItemIsEditable if wholesale and not self._is_stationery_row(row) else flags & ~Qt.ItemFlag.ItemIsEditable)
+                discount_item.setFlags(flags | Qt.ItemFlag.ItemIsEditable)
         self._editing_cart = False
         self.recalculate_all_rows()
 
@@ -846,27 +1283,26 @@ class SalesWindow(QWidget):
                 filtered.append(product)
         return SalesWindow._rank_search_results(filtered, search_tokens)
 
+    def _refresh_product_cache(self) -> None:
+        """Refresh once after product changes; keystrokes never query SQLite."""
+        try:
+            self.cached_products = self.connection.execute("SELECT * FROM products ORDER BY name COLLATE NOCASE").fetchall()
+        except sqlite3.Error:
+            self.cached_products = []
+        self.smart_search = SmartSearchEngine(self.cached_products)
+
+    def _on_search_text_changed(self, term: str) -> None:
+        self.update_search_results(term)
+
     def update_search_results(self, term: str) -> None:
-        """Real-time product search with zero-length safe multi-token matching and relevance sorting."""
+        """Instant in-memory ranked search for the sales product picker."""
         self.search_results.blockSignals(True)
         self.search_results.clear()
 
-        search_term = (term or "").strip()
-        if not search_term:
-            self.search_results.blockSignals(False)
-            return
-
-        search_tokens = self._tokenize_search_query(search_term)
-        if not search_tokens:
-            self.search_results.blockSignals(False)
-            return
-
         try:
-            query, params = self._build_multi_token_sql(search_tokens)
-            rows = self.connection.execute(query, params).fetchall()
-            ranked_rows = self._rank_search_results(rows, search_tokens)
-
-            for row in ranked_rows[:50]:
+            search_term = (term or "").strip()
+            ranked_rows = self.smart_search.search(search_term, limit=50)
+            for row in ranked_rows:
                 display_text = f"{self._get_product_field(row, 'name')}  [{self._get_product_field(row, 'barcode') or 'no barcode'}]"
                 self.search_results.addItem(display_text, self._get_product_field(row, 'id'))
         except Exception as e:
@@ -877,7 +1313,7 @@ class SalesWindow(QWidget):
     def add_selected_search_item(self) -> None:
         product_id = self.search_results.currentData()
         if product_id is not None:
-            row = self.connection.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+            row = next((item for item in self.cached_products if self._get_product_field(item, "id") == str(product_id)), None)
             if row: self.add_product(row)
         self.search_input.clear(); self.barcode_input.setFocus()
 
@@ -893,19 +1329,14 @@ class SalesWindow(QWidget):
         discount_percent = 0.0
         price_editable = True
         discount_editable = self.wholesale_radio.isChecked()
-        if self._is_stationery_category(product['category']):
-            retail_price = wholesale_price if wholesale_price > 0 else retail_price
-            discount_percent = 0.0
-            price_editable = False
-            discount_editable = False
-        elif self.wholesale_radio.isChecked():
-            discount_percent = self._wholesale_discount_percent(retail_price, wholesale_price)
+        if self.wholesale_radio.isChecked():
+            discount_percent = self._product_discount_percent(product, retail_price, wholesale_price)
         self._set_item(row, 0, product['barcode'] or "", product['id'])
         barcode_item = self.cart.item(row, 0)
         if barcode_item is not None:
             barcode_item.setData(Qt.ItemDataRole.UserRole + 1, wholesale_price)
         self._set_item(row, 1, product['name'])
-        self._set_item(row, 2, retail_price, editable=price_editable); self._set_item(row, 3, quantity); self._set_item(row, 4, f"{discount_percent:g}%", editable=discount_editable); self._set_item(row, 5, retail_price * quantity * (1 - discount_percent / 100), editable=False)
+        self._set_item(row, 2, retail_price, editable=price_editable); self._set_item(row, 3, quantity); self._set_item(row, 4, f"{discount_percent:g}%", editable=discount_editable); self._set_item(row, 5, retail_price * quantity, editable=False)
         self.recalculate_row(self.cart.item(row, 3))
         if discount_editable:
             self.cart.setCurrentCell(row, 4)
@@ -952,19 +1383,12 @@ class SalesWindow(QWidget):
         self.add_custom_item(item_name, unit_price, quantity)
 
     def add_custom_item(self, name: str, unit_price: float, quantity: int = 1) -> None:
-        row = self.cart.rowCount()
-        self.cart.insertRow(row)
-        self._set_item(row, 0, "", None)
-        self._set_item(row, 1, name)
-        self._set_item(row, 2, float(unit_price))
-        self._set_item(row, 3, float(quantity))
-        self._set_item(row, 4, "0%", editable=False)
-        self._set_item(row, 5, float(unit_price) * float(quantity), editable=False)
-        item = self.cart.item(row, 0)
-        if item is not None:
-            item.setData(Qt.ItemDataRole.UserRole, None)
-        self.cart.setCurrentCell(row, 1)
-        self.update_totals()
+        try:
+            product = self.db.add_quick_custom_product(name, unit_price, stock_quantity=10)
+            self.add_product(product, quantity=quantity)
+            self.voice_status_label.setText("✅ Custom item stock mein add ho gaya (Stock: 10)")
+        except Exception as e:
+            QMessageBox.critical(self, "Custom Item Error", f"Failed to add custom item: {e}")
 
     def _set_item(self, row: int, col: int, value: Any, data: Any = None, editable: bool = True) -> None:
         self._editing_cart = True
@@ -990,6 +1414,27 @@ class SalesWindow(QWidget):
         except ValueError:
             return 0.0
 
+    def _cart_raw_items(self) -> list[dict[str, Any]]:
+        items = []
+        for row in range(self.cart.rowCount()):
+            product_id = self.cart.item(row, 0).data(Qt.ItemDataRole.UserRole) if self.cart.item(row, 0) else None
+            product_info = self.connection.execute(
+                "SELECT * FROM products WHERE id=?",
+                (product_id,),
+            ).fetchone() if product_id else None
+            items.append({
+                "product_id": product_id,
+                "barcode": self.cart.item(row, 0).text() if self.cart.item(row, 0) else "",
+                "name": product_info["name"] if product_info else (self.cart.item(row, 1).text() if self.cart.item(row, 1) else "Custom Item"),
+                "category": product_info["category"] if product_info else "Custom",
+                "price": self._number(self.cart.item(row, 2)),
+                "quantity": self._number(self.cart.item(row, 3)),
+                "discount_percent": self._number(self.cart.item(row, 4)),
+                "wholesale_price": float(product_info["wholesale_price"] or 0.0) if product_info else 0.0,
+                "cost_price": float(product_info["buy_price"] or 0.0) if product_info else 0.0,
+            })
+        return items
+
     def _calc_row_total(self, row: int) -> float:
         unit_price_item = self.cart.item(row, 2)
         quantity_item = self.cart.item(row, 3)
@@ -1006,17 +1451,16 @@ class SalesWindow(QWidget):
             quantity = 0.0
 
         try:
-            discount_percent = float(discount_item.text().replace("%", "")) if discount_item else 0.0
+            discount_percent = float(discount_item.text().replace(",", "").replace("%", "")) if discount_item else 0.0
         except ValueError:
             discount_percent = 0.0
 
-        row_total = max(0.0, unit_price * quantity)
-        if self._is_stationery_row(row):
-            return row_total
-        if self.wholesale_radio.isChecked():
-            row_total = max(0.0, row_total * (1 - discount_percent / 100))
-
-        return row_total
+        payload = calculate_cart_payload([{
+            "quantity": quantity,
+            "price": unit_price,
+            "discount_percent": discount_percent,
+        }])
+        return float(payload["items"][0]["total"]) if payload["items"] else 0.0
 
     def recalculate_row(self, item: QTableWidgetItem) -> None:
         if self._editing_cart or item.column() not in (2, 3, 4):
@@ -1025,9 +1469,7 @@ class SalesWindow(QWidget):
         row = item.row()
         self.cart.blockSignals(True)
         try:
-            if self._is_stationery_row(row):
-                self._enforce_stationery_row(row)
-            elif item.column() == 4 and self.wholesale_radio.isChecked():
+            if item.column() == 4:
                 self._set_item(row, 4, f"{self._number(item):g}%", editable=True)
 
             total = self._calc_row_total(row)
@@ -1035,21 +1477,19 @@ class SalesWindow(QWidget):
         finally:
             self.cart.blockSignals(False)
 
-        self.update_totals()
+        self._recalculate_sales_totals()
 
     def recalculate_all_rows(self) -> None:
         self._editing_cart = True
         self.cart.blockSignals(True)
         try:
             for row in range(self.cart.rowCount()):
-                if self._is_stationery_row(row):
-                    self._enforce_stationery_row(row)
                 total = self._calc_row_total(row)
                 self._set_item(row, 5, total, editable=False)
         finally:
             self.cart.blockSignals(False)
             self._editing_cart = False
-        self.update_totals()
+        self._recalculate_sales_totals()
 
     def remove_selected_cart_item(self) -> None:
         current_row = self.cart.currentRow()
@@ -1068,29 +1508,61 @@ class SalesWindow(QWidget):
     def remove_selected_row(self) -> None:
         self.remove_selected_cart_item()
 
-    def update_totals(self) -> None:
-        gross = sum(self._number(self.cart.item(r, 2)) * self._number(self.cart.item(r, 3)) for r in range(self.cart.rowCount()))
-        wholesale_discount = sum(self._number(self.cart.item(r, 2)) * self._number(self.cart.item(r, 3)) * self._number(self.cart.item(r, 4)) / 100 for r in range(self.cart.rowCount()))
-        retail_discount = self._number(self.retail_bill_discount_input) if self.retail_radio.isChecked() else 0
-        discount = wholesale_discount if self.wholesale_radio.isChecked() else min(retail_discount, gross)
-        net = gross - discount
-        self.gross_label.setText(f"Gross: Rs {gross:,.2f}"); self.discount_label.setText(f"Cart Discount: Rs {discount:,.2f}"); self.net_label.setText(f"Net: Rs {net:,.2f}")
+    def _recalculate_sales_totals(self) -> None:
+        payload = calculate_cart_payload(
+            self._cart_raw_items(),
+            bill_discount=self._number(self.retail_bill_discount_input),
+            is_wholesale=self.wholesale_radio.isChecked(),
+        )
+        self.cart.blockSignals(True)
+        try:
+            for row, item in enumerate(payload["items"]):
+                self._set_item(row, 5, item["total"], editable=False)
+        finally:
+            self.cart.blockSignals(False)
+        self.gross_label.setText(f"Gross: Rs {payload['gross_total']:,.2f}")
+        line_discount = payload["total_discount_given"] - payload["bill_discount"]
+        self.discount_label.setText(f"Line Discounts: Rs {line_discount:,.2f}")
+        self.net_label.setText(f"Net: Rs {payload['net_payable']:,.2f}")
         self.update_remaining_balance()
 
+    def update_totals(self) -> None:
+        """Compatibility wrapper for callers that refresh the cart totals."""
+        self._recalculate_sales_totals()
+
     def load_customers(self) -> None:
-        selected_id = self.khata_customer_combo.currentData()
+        selected_id = self.khata_customer_combo.currentData() if self.khata_customer_combo.currentIndex() > 0 else None
         self.khata_customer_combo.blockSignals(True)
-        self.khata_customer_combo.clear(); self.khata_customer_combo.addItem("Select Khata account", None)
-        for row in self.connection.execute("SELECT id, name, COALESCE(phone, '') AS phone FROM customers WHERE is_khata = 1 ORDER BY name"):
-            display_text = f"{row['name']} ({row['phone']})" if row['phone'] else row['name']
+        self.khata_customer_combo.clear()
+        # Do NOT add dummy "Select Khata account" text; use placeholder instead
+        rows = self.connection.execute(
+            """
+            SELECT c.id, c.name, COALESCE(c.phone, '') AS phone,
+                   COALESCE(c.opening_balance, 0) + COALESCE(SUM(l.debit), 0) - COALESCE(SUM(l.credit), 0) AS balance
+            FROM customers c
+            LEFT JOIN customer_ledger l ON l.customer_id = c.id
+            WHERE c.is_khata = 1
+            GROUP BY c.id, c.name, c.phone, c.opening_balance
+            ORDER BY c.name
+            """
+        ).fetchall()
+        for row in rows:
+            balance = float(row['balance'] or 0.0)
+            display_text = f"{row['name']} | {row['phone']} | Prev Bal: Rs. {balance:,.0f}" if row['phone'] else f"{row['name']} | Prev Bal: Rs. {balance:,.0f}"
             self.khata_customer_combo.addItem(display_text, row['id'])
             index = self.khata_customer_combo.count() - 1
             self.khata_customer_combo.setItemData(index, row['id'], Qt.ItemDataRole.UserRole)
-        index = self.khata_customer_combo.findData(selected_id)
-        if index >= 0: self.khata_customer_combo.setCurrentIndex(index)
+        # Set index to -1 so placeholder is shown when no customer selected
+        self.khata_customer_combo.setCurrentIndex(-1)
+        # Try to restore previous selection if it exists
+        if selected_id is not None:
+            index = self.khata_customer_combo.findData(selected_id)
+            if index >= 0: self.khata_customer_combo.setCurrentIndex(index)
         self.khata_customer_combo.blockSignals(False)
+        # Re-setup completer with updated customer list for instant substring search
+        self._setup_khata_completer()
 
-    def _customer_type_changed(self) -> None:
+    def _customer_type_changed(self, _index: int = -1) -> None:
         is_khata = bool(self.customer_type_combo.currentData())
         self.walk_in_name_input.setVisible(not is_khata)
         self.khata_customer_combo.setVisible(is_khata)
@@ -1100,7 +1572,81 @@ class SalesWindow(QWidget):
             self.paid_amount_input.setValue(0.0)
             self.remaining_balance_label.setText("Remaining: Rs 0.00")
         self._refresh_khata_warning()
+        # Clear khata combo if switching to walk-in
+        if not is_khata:
+            self.khata_customer_combo.setCurrentIndex(-1)
         self.barcode_input.setFocus()
+    
+    def _on_khata_combo_focus_in(self, event: QEvent) -> None:
+        """Auto-select-all when customer search input receives focus (allows immediate typing overwrite)."""
+        # Call parent class focusInEvent first
+        super(QComboBox, self.khata_customer_combo).focusInEvent(event)
+        # Auto-select all text in the line edit for immediate overwrite
+        line_edit = self.khata_customer_combo.lineEdit()
+        if line_edit is not None:
+            line_edit.selectAll()
+
+    def _setup_khata_completer(self) -> None:
+        """Configure QCompleter with MatchContains mode for instant substring/partial name search."""
+        # Build customer display list with name | phone | balance format
+        customer_list = []
+        for row in self.connection.execute(
+            """
+            SELECT c.name, COALESCE(c.phone, '') AS phone,
+                   COALESCE(c.opening_balance, 0) + COALESCE(SUM(l.debit), 0) - COALESCE(SUM(l.credit), 0) AS balance
+            FROM customers c
+            LEFT JOIN customer_ledger l ON l.customer_id = c.id
+            WHERE c.is_khata = 1
+            GROUP BY c.id, c.name, c.phone, c.opening_balance
+            ORDER BY c.name
+            """
+        ):
+            balance = float(row['balance'] or 0.0)
+            display_text = f"{row['name']} | {row['phone']} | Prev Bal: Rs. {balance:,.0f}" if row['phone'] else f"{row['name']} | Prev Bal: Rs. {balance:,.0f}"
+            customer_list.append(display_text)
+        
+        # Create QCompleter with MatchContains filter mode (matches anywhere in string)
+        completer = QCompleter(customer_list, self)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)  # Matches anywhere in name/phone/balance
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)  # Case-insensitive matching
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)  # Show dropdown popup
+        
+        # Attach completer to khata customer combo line edit
+        self.khata_customer_combo.setCompleter(completer)
+        completer.activated.connect(self._commit_khata_customer_selection)
+
+    def _commit_khata_customer_selection(self, text: str = "") -> None:
+        """Commit the highlighted or typed Khata customer and continue to barcode entry."""
+        line_edit = self.khata_customer_combo.lineEdit()
+        selected_text = (text or (line_edit.text() if line_edit is not None else "")).strip()
+        if not selected_text:
+            return
+
+        customer_index = self.khata_customer_combo.findText(selected_text, Qt.MatchFlag.MatchExactly)
+        if customer_index < 0 and self.khata_customer_combo.completer() is not None:
+            completion = self.khata_customer_combo.completer().currentCompletion().strip()
+            if completion:
+                customer_index = self.khata_customer_combo.findText(completion, Qt.MatchFlag.MatchExactly)
+        if customer_index < 0:
+            return
+
+        self.khata_customer_combo.setCurrentIndex(customer_index)
+        self.khata_customer_combo.completer().popup().hide()
+        self._on_khata_customer_selected()
+
+    def _on_khata_customer_selected(self) -> None:
+        """Handle instant customer selection when user presses Enter or clicks from completer popup.
+        Resolves customer_id and auto-focuses to barcode input for ultra-fast billing."""
+        # Only process if a valid customer is selected (index >= 0)
+        if self.khata_customer_combo.currentIndex() < 0:
+            return
+        
+        # Customer data automatically updated via currentIndexChanged connected to _refresh_khata_warning
+        # which fetches balance and updates warning label
+        
+        # Auto-focus to barcode input for ultra-fast billing workflow
+        self.barcode_input.setFocus()
+        self.barcode_input.clear()
 
     def _refresh_khata_warning(self) -> None:
         if not self.customer_type_combo.currentData():
@@ -1114,11 +1660,7 @@ class SalesWindow(QWidget):
             self.lbl_khata_warning.setText("")
             return
 
-        row = self.connection.execute(
-            "SELECT COALESCE(current_balance, 0) AS current_balance FROM customers WHERE id = ?",
-            (customer_id,),
-        ).fetchone()
-        balance = float(row["current_balance"]) if row and row["current_balance"] is not None else 0.0
+        balance = self.db_manager.get_customer_real_balance(customer_id)
         if balance > 0:
             self.lbl_khata_warning.setText(f"⚠️ Baqaya: Rs. {balance:,.0f}")
             self.lbl_khata_warning.setStyleSheet(
@@ -1144,34 +1686,71 @@ class SalesWindow(QWidget):
         thread.finished.connect(thread.deleteLater)
         thread.start()
 
+    def _dispatch_invoice_whatsapp(
+        self,
+        customer_name: str,
+        customer_phone: Any,
+        invoice_no: str,
+        bill_total: float,
+        amount_paid: float,
+        current_khata_balance: float,
+        timestamp: str | None = None,
+        is_account_holder: bool = False,
+        items_summary: str = "",
+    ) -> bool:
+        """Queue an invoice WhatsApp message after printing, without blocking the sales flow."""
+        display_name = (customer_name or "Customer").strip() or "Customer"
+        if display_name.lower() in {"walk-in", "walk in", "walkin", "n/a", "na"}:
+            return False
+
+        formatted_phone = _format_whatsapp_phone_number(customer_phone)
+        if not formatted_phone:
+            return False
+
+        shop_name = self._load_shop_info().get("business_name") or get_shop_metadata().get("shop_name") or "Business Name"
+        message = build_invoice_whatsapp_message(
+            customer_name=display_name,
+            invoice_no=invoice_no,
+            date_time=timestamp,
+            shop_name=shop_name,
+            total_bill=float(bill_total or 0.0),
+            paid_amount=float(amount_paid or 0.0),
+            new_khata_balance=float(current_khata_balance or 0.0),
+            items_summary=items_summary,
+        )
+
+        payload = [{"name": display_name, "phone": formatted_phone, "message": message}]
+        try:
+            worker = WhatsAppDispatchWorker(payload, delay_seconds=2.0)
+            worker.finished.connect(worker.deleteLater)
+            worker.start()
+            return True
+        except Exception:
+            return False
+
+    def _show_print_confirmation(self, customer_name: str, customer_phone: Any, queued: bool) -> None:
+        """Show the post-print confirmation immediately after successful printing."""
+        if queued:
+            display_name = (customer_name or "Customer").strip() or "Customer"
+            display_phone = _display_whatsapp_phone(customer_phone)
+            message = (
+                "📄 Bill kamiyabi se print ho gaya hai!\n\n"
+                f"📱 WhatsApp Status: Customer ({display_name} - {display_phone}) ko bill statement background mein send ho rahi hai.\n"
+                "⏱️ Taqreeban 10 se 15 seconds ke andar customer ko WhatsApp par receive ho jayegi."
+            )
+            QMessageBox.information(self, "✅ Bill Printed & WhatsApp Queued", message)
+            return
+
+        QMessageBox.information(self, "✅ Bill Printed", "📄 Bill kamiyabi se print ho gaya hai!")
+
     def _cart_data(self) -> list[dict[str, Any]]:
-        cart_items = []
-        for r in range(self.cart.rowCount()):
-            product_id = self.cart.item(r, 0).data(Qt.ItemDataRole.UserRole)
-            product_info = self.connection.execute("SELECT name, category, buy_price, wholesale_price FROM products WHERE id=?", (product_id,)).fetchone() if product_id else None
-            custom_item = product_id is None and self.cart.item(r, 1) is not None
-
-            item_data = {
-                "product_id": product_id,
-                "barcode": self.cart.item(r, 0).text(),
-                "name": product_info['name'] if product_info else self.cart.item(r, 1).text(),
-                "category": product_info['category'] if product_info else ("Custom" if custom_item else ""),
-                "price": self._number(self.cart.item(r, 2)),
-                "quantity": self._number(self.cart.item(r, 3)),
-                "discount_percent": self._number(self.cart.item(r, 4)),
-                "total": self._calc_row_total(r),
-                "cost_price": float(product_info['buy_price']) if product_info else 0.0,
-                "is_custom": custom_item,
-            }
-
-            if product_info and self._is_stationery_category(item_data['category']):
-                wholesale_price = float(product_info['wholesale_price'])
-                item_data['price'] = wholesale_price if wholesale_price > 0 else item_data['price']
-                item_data['discount_percent'] = 0.0
-                item_data['total'] = item_data['price'] * item_data['quantity']
-
-            cart_items.append(item_data)
-        return cart_items
+        payload = calculate_cart_payload(
+            self._cart_raw_items(),
+            is_wholesale=self.wholesale_radio.isChecked(),
+        )
+        for item in payload["items"]:
+            item["is_custom"] = item.get("product_id") is None
+        return payload["items"]
 
     def _product_cost(self, product_id: int | None) -> float:
         if product_id is None: return 0.0
@@ -1183,6 +1762,33 @@ class SalesWindow(QWidget):
         for row in self.connection.execute("SELECT id FROM customers WHERE prefix_code IS NULL OR TRIM(prefix_code)='' ORDER BY id"):
             while chr(64 + sequence) in used: sequence += 1
             prefix = chr(64 + sequence); self.connection.execute("UPDATE customers SET prefix_code=? WHERE id=?", (prefix, row[0])); used.add(prefix); sequence += 1
+
+    @staticmethod
+    def resolve_immutable_sale_total(sale_row: sqlite3.Row | dict[str, Any] | None) -> float:
+        """Return the persisted invoice total from the sale record, never by re-deriving from product prices."""
+        if sale_row is None:
+            return 0.0
+        if isinstance(sale_row, sqlite3.Row):
+            candidate_keys = ("total_amount", "net_total", "grand_total", "amount")
+            for key in candidate_keys:
+                if key in sale_row.keys():
+                    value = sale_row[key]
+                    if value is not None:
+                        return float(value)
+            return 0.0
+        for key in ("total_amount", "net_total", "grand_total", "amount"):
+            value = sale_row.get(key)
+            if value is not None:
+                return float(value)
+        return 0.0
+
+    @staticmethod
+    def build_customer_ledger_entry(net_payable: float, cash_received: float) -> tuple[float, float]:
+        """Persist the frozen sale total on the debit side and actual cash received on the credit side."""
+        net_payable = max(0.0, float(net_payable or 0.0))
+        cash_received = max(0.0, float(cash_received or 0.0))
+        cash_received = min(cash_received, net_payable)
+        return net_payable, cash_received
 
     def _next_invoice(self, khata: bool, customer_id: int | None = None) -> str:
         # Use new 'SS-XXXXXX' format for retail, keep old logic for Khata
@@ -1229,14 +1835,12 @@ class SalesWindow(QWidget):
 
     def checkout(self, print_format: str) -> None:
 
-        items = self._cart_data()
-        for item in items:
-            if self._is_stationery_category(item.get('category')):
-                wholesale_price = self.connection.execute("SELECT wholesale_price FROM products WHERE id=?", (item['product_id'],)).fetchone()
-                wholesale_price_val = float(wholesale_price['wholesale_price']) if wholesale_price else 0.0
-                item['price'] = wholesale_price_val if wholesale_price_val > 0 else item['price']
-                item['discount_percent'] = 0.0
-                item['total'] = item['price'] * item['quantity']
+        payload = calculate_cart_payload(
+            self._cart_raw_items(),
+            bill_discount=self._number(self.retail_bill_discount_input),
+            is_wholesale=self.wholesale_radio.isChecked(),
+        )
+        items = payload["items"]
         if not items:
             QMessageBox.information(self, "Empty Cart", "Add at least one item before checkout.")
             return
@@ -1263,16 +1867,32 @@ class SalesWindow(QWidget):
             customer_id = self.khata_customer_combo.currentData()
             if customer_id is None:
                 QMessageBox.warning(self, "Khata account required", "Select a Khata customer before checkout."); return
-            customer_name = self.khata_customer_combo.currentText()
+            customer_row = self.connection.execute(
+                "SELECT name, phone FROM customers WHERE id = ?",
+                (customer_id,),
+            ).fetchone()
+            customer_name = (customer_row["name"] if customer_row and customer_row["name"] else "Customer").strip()
+            customer_phone = customer_row["phone"] if customer_row else None
         else:
             customer_id = None
             customer_name = self.walk_in_name_input.text().strip() or "Walk-in Customer"
+            customer_phone = None
+
+        previous_khata = 0.0
+        if khata:
+            try:
+                previous_khata = float(self.db.get_customer_real_balance(customer_id) or 0.0)
+            except (TypeError, ValueError, sqlite3.Error):
+                previous_khata = 0.0
         
-        gross = sum(i['price']*i['quantity'] for i in items)
-        discount = sum(i['price'] * i['quantity'] * i['discount_percent'] / 100 for i in items) if self.wholesale_radio.isChecked() else min(self._number(self.retail_bill_discount_input), gross)
-        net = gross-discount
+        # Gross is based on the undiscounted unit rates; net uses frozen row totals.
+        # The manual bill discount is applied once after all row-level discounts.
+        gross = payload["gross_total"]
+        discount = payload["bill_discount"]
+        net = payload["net_payable"]
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
+        shop_info = self._load_shop_info()
         try:
             with self.connection:
                 paid_amount = float(self.paid_amount_input.value()) if khata else net
@@ -1281,27 +1901,28 @@ class SalesWindow(QWidget):
                 payment_summary = resolve_payment_breakdown(net, paid_amount, credit_amount)
                 invoice = self._next_invoice(khata, customer_id)
                 sale_id = self.connection.execute(
-                    "INSERT INTO sales(invoice_no, customer_id, customer_name, cashier_username, is_khata, billing_mode, gross_total, cart_discount, net_total, paid_amount, credit_amount, printed_format, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (invoice, customer_id, customer_name, cashier, int(khata), "Wholesale" if self.wholesale_radio.isChecked() else "Retail", gross, discount, net, paid_amount, credit_amount, print_format, timestamp)
+                    "INSERT INTO sales(invoice_no, customer_id, customer_name, cashier_username, is_khata, billing_mode, gross_total, cart_discount, net_total, total_amount, paid_amount, credit_amount, printed_format, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (invoice, customer_id, customer_name, cashier, int(khata), "Wholesale" if self.wholesale_radio.isChecked() else "Retail", gross, discount, net, net, paid_amount, credit_amount, print_format, timestamp)
                 ).lastrowid
                 
                 for item in items:
-                    item_discount = item['price'] * item['quantity'] * item['discount_percent'] / 100
-                    self.connection.execute("INSERT INTO sale_items(sale_id,product_id,barcode,item_name,unit_price,quantity,discount,discount_percent,total,cost_price) VALUES(?,?,?,?,?,?,?,?,?,?)", (sale_id, item['product_id'], item['barcode'], item['name'], item['price'], item['quantity'], item_discount, item['discount_percent'], item['total'], item['cost_price']))
+                    # Store the entered percentage for display and the frozen discounted line total.
+                    self.connection.execute("INSERT INTO sale_items(sale_id,product_id,barcode,item_name,unit_price,quantity,discount,discount_percent,total,cost_price) VALUES(?,?,?,?,?,?,?,?,?,?)", (sale_id, item['product_id'], item['barcode'], item['name'], item['price'], item['quantity'], 0.0, item['discount_percent'], item['total'], item['cost_price']))
                     if item['product_id'] is not None:
                         self.connection.execute("UPDATE products SET stock=stock-? WHERE id=?", (item['quantity'], item['product_id']))
+                self.db_manager.invalidate_catalog_cache()
                 
                 if khata:
-                    remaining_balance = float(payment_summary.get("credit_amount") or 0.0)
+                    debit_amount, credit_amount = self.build_customer_ledger_entry(net, paid_amount)
                     description = f"Bill #{invoice} (Total: {net:,.2f}, Paid: {paid_amount:,.2f})"
                     self.connection.execute(
                         "INSERT INTO customer_ledger(customer_id,transaction_date,invoice_no,debit,credit,note,description) VALUES(?,?,?,?,?,?,?)",
-                        (customer_id, timestamp, invoice, remaining_balance, 0.0, description, description),
+                        (customer_id, timestamp, invoice, debit_amount, credit_amount, description, description),
                     )
-                    self.connection.execute(
-                        "UPDATE customers SET balance = COALESCE(balance, 0) + ?, current_balance = COALESCE(current_balance, 0) + ? WHERE id = ?",
-                        (remaining_balance, remaining_balance, customer_id)
-                    )
+                    self.db_manager.get_customer_real_balance(customer_id)
+
+                snapshot_payload = create_invoice_snapshot(self.connection, sale_id, shop_info=shop_info)
+                print_snapshot = snapshot_payload
         except sqlite3.Error as error:
             QMessageBox.critical(self, "Sale not saved", f"The transaction was rolled back safely.\\n{error}"); return
         
@@ -1309,40 +1930,95 @@ class SalesWindow(QWidget):
         if not khata and print_format == "thermal":
             self._call_hw_manager("open_cash_drawer")
 
-        if khata and (paid_amount < net or credit_amount > 0):
-            customer_row = self.connection.execute(
-                "SELECT name, phone, current_balance FROM customers WHERE id = ?",
-                (customer_id,),
-            ).fetchone()
-            customer_name_clean = customer_row["name"] if customer_row else customer_name
-            customer_phone = customer_row["phone"] if customer_row else None
-            total_balance = float(customer_row["current_balance"]) if customer_row and customer_row["current_balance"] is not None else 0.0
-            self._dispatch_auto_whatsapp(customer_name_clean, customer_phone, net, total_balance)
-
         paid_amount = float(self.paid_amount_input.value()) if khata else net
         balance_due = max(0.0, net - paid_amount) if khata else 0.0
-        self.print_invoice(invoice, customer_name, items, gross, discount, net, print_format, timestamp, paid_amount, balance_due, credit_amount=credit_amount)
-        self.cart.setRowCount(0); self.walk_in_name_input.clear(); self.retail_bill_discount_input.clear(); self.paid_amount_input.setValue(0.0); self.update_totals(); self.barcode_input.setFocus()
+
+        customer_phone = customer_phone if khata else None
+        new_khata_balance = 0.0
+        if khata:
+            customer_row = self.connection.execute(
+                "SELECT phone FROM customers WHERE id = ?",
+                (customer_id,),
+            ).fetchone()
+            customer_phone = customer_row["phone"] if customer_row else customer_phone
+            new_khata_balance = self.db_manager.get_customer_real_balance(customer_id)
+        total_khata_due = previous_khata + net - paid_amount if khata else 0.0
+
+        self.print_invoice(
+            invoice,
+            customer_name,
+            items,
+            gross,
+            discount,
+            net,
+            print_format,
+            timestamp,
+            paid_amount,
+            balance_due,
+            credit_amount=credit_amount,
+            customer_phone=customer_phone,
+            is_account_holder=khata,
+            new_khata_balance=new_khata_balance,
+            previous_khata=previous_khata,
+            total_khata_due=total_khata_due,
+            sale_id=sale_id,
+            sale_snapshot=locals().get('print_snapshot'),
+        )
+        # Reset all sales fields to defaults
+        self.cart.setRowCount(0)
+        self.walk_in_name_input.clear()
+        self.retail_bill_discount_input.clear()
+        self.paid_amount_input.setValue(0.0)
+        self._apply_default_bill_state()
+        self.update_totals()
+        self.barcode_input.setFocus()
 
     def update_remaining_balance(self) -> None:
         if not self.customer_type_combo.currentData():
             self.remaining_balance_label.setText("Remaining: Rs 0.00")
             return
         gross = sum(self._number(self.cart.item(r, 2)) * self._number(self.cart.item(r, 3)) for r in range(self.cart.rowCount()))
-        wholesale_discount = sum(self._number(self.cart.item(r, 2)) * self._number(self.cart.item(r, 3)) * self._number(self.cart.item(r, 4)) / 100 for r in range(self.cart.rowCount()))
         retail_discount = self._number(self.retail_bill_discount_input) if self.retail_radio.isChecked() else 0
-        discount = wholesale_discount if self.wholesale_radio.isChecked() else min(retail_discount, gross)
+        discount = 0 if self.wholesale_radio.isChecked() else min(retail_discount, gross)
         net = gross - discount
         paid_amount = float(self.paid_amount_input.value())
         balance_due = max(0.0, net - paid_amount)
         self.remaining_balance_label.setText(f"Remaining: Rs {balance_due:,.2f}")
 
-    def print_invoice(self, invoice: str, customer: str, items: list[dict[str, Any]], gross: float, discount: float, net: float, print_format: str, timestamp: str | None = None, paid_amount: float = 0.0, balance_due: float = 0.0, credit_amount: float = 0.0) -> None:
+    def print_invoice(
+        self,
+        invoice: str,
+        customer: str,
+        items: list[dict[str, Any]],
+        gross: float,
+        discount: float,
+        net: float,
+        print_format: str,
+        timestamp: str | None = None,
+        paid_amount: float = 0.0,
+        balance_due: float = 0.0,
+        credit_amount: float = 0.0,
+        customer_phone: Any = None,
+        is_account_holder: bool = False,
+        new_khata_balance: float = 0.0,
+        previous_khata: float = 0.0,
+        total_khata_due: float = 0.0,
+        sale_id: int | None = None,
+        sale_snapshot: dict[str, Any] | None = None,
+    ) -> None:
         """Print the invoice using the appropriate printer module for thermal or A5 formats."""
 
-        # Fetch the active shop settings/metadata before building sale_data so
-        # both printer formats always reflect the current System Settings.
         shop_info = self._load_shop_info()
+        if sale_snapshot is None and sale_id is not None:
+            sale_snapshot = get_invoice_snapshot_for_reprint(self.connection, sale_id, shop_info=shop_info)
+        if sale_snapshot:
+            items = sale_snapshot.get('items', items) or items
+            gross = float(sale_snapshot.get('gross_total', gross))
+            discount = float(sale_snapshot.get('cart_discount', discount))
+            net = float(sale_snapshot.get('net_total', net))
+            customer = str(sale_snapshot.get('customer_name') or customer)
+            invoice = str(sale_snapshot.get('invoice_no') or invoice)
+            shop_info = sale_snapshot.get('shop_info') or shop_info
 
         normalized_items = []
         normalized_gross = 0.0
@@ -1350,26 +2026,9 @@ class SalesWindow(QWidget):
 
         for item in items:
             normalized = dict(item)
-            category_name = str(normalized.get("category") or "").strip()
             quantity = float(normalized.get("qty", normalized.get("quantity", 1)) or 1)
             unit_price = float(normalized.get("price", normalized.get("unit_price", 0.0)) or 0.0)
-            wholesale_price = float(normalized.get("wholesale_price", normalized.get("wholesale", 0.0)) or 0.0)
             discount_percent = float(normalized.get("discount_percent", 0.0) or 0.0)
-
-            if category_name.lower() == "stationery":
-                effective_price = wholesale_price if wholesale_price > 0 else unit_price
-                normalized["price"] = effective_price
-                normalized["unit_price"] = effective_price
-                normalized["qty"] = quantity
-                normalized["quantity"] = quantity
-                normalized["discount_percent"] = 0.0
-                normalized["disc_pct"] = 0.0
-                normalized["disc_amount"] = 0.0
-                normalized["total"] = quantity * effective_price
-                normalized["wholesale_price"] = effective_price
-                normalized_items.append(normalized)
-                normalized_gross += quantity * effective_price
-                continue
 
             normalized["price"] = unit_price
             normalized["unit_price"] = unit_price
@@ -1377,13 +2036,21 @@ class SalesWindow(QWidget):
             normalized["quantity"] = quantity
             normalized["discount_percent"] = discount_percent
             normalized["disc_pct"] = discount_percent
-            normalized["disc_amount"] = unit_price * quantity * discount_percent / 100
-            normalized["total"] = float(normalized.get("total", unit_price * quantity * (1 - discount_percent / 100)))
+            # Preserve the frozen discounted line total from the sale snapshot.
+            normalized["disc_amount"] = 0.0  # discount amounts not calculated at item level
+            normalized["total"] = float(normalized.get("total", unit_price * quantity))
             normalized_items.append(normalized)
             normalized_gross += float(normalized["total"]) if normalized.get("total") is not None else unit_price * quantity
-            normalized_discount += unit_price * quantity * discount_percent / 100
+            # normalized_discount tracks order-level discounts only, not item-level
 
         normalized_net = max(0.0, normalized_gross - normalized_discount)
+
+        whatsapp_items_summary = ", ".join(
+            f"{item.get('name', 'Item')} x{item.get('qty', item.get('quantity', 1))}"
+            for item in normalized_items[:8]
+        )
+        if len(normalized_items) > 8:
+            whatsapp_items_summary += f" +{len(normalized_items) - 8} more"
 
         if print_format == "thermal":
             thermal_items = [
@@ -1409,18 +2076,58 @@ class SalesWindow(QWidget):
                 "paid_amount": float(paid_amount),
                 "balance_due": float(balance_due),
                 "credit_amount": float(credit_amount),
+                "previous_khata": float(previous_khata) if is_account_holder else 0.0,
+                "total_khata_due": float(total_khata_due) if is_account_holder else 0.0,
                 "payment_status": resolve_payment_breakdown(normalized_net, paid_amount, credit_amount).get("payment_status", "FULL CASH"),
                 "shop_info": shop_info,
             }
 
             try:
-                success, message = print_thermal_receipt(sale_data)
+                thermal_printer_name = self.db.get_setting("thermal_printer_name", "").strip()
+
+                success, message = print_thermal_receipt(sale_data, printer_name=thermal_printer_name)
                 if not success:
                     QMessageBox.critical(self, "Print Error", message)
-                else:
-                    play_sale_complete_sound()
+                    return
+                QMessageBox.information(self, "Receipt Printed", message)
+                play_sale_complete_sound()
+                queued = False
+                if is_account_holder and customer_phone:
+                    try:
+                        customer_message = build_invoice_whatsapp_message(
+                            customer_name=customer,
+                            invoice_no=invoice,
+                            date_time=str(timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                            shop_name=self._load_shop_info().get("business_name") or get_shop_metadata().get("shop_name") or "Business Name",
+                            total_bill=float(normalized_net),
+                            paid_amount=float(paid_amount),
+                            new_khata_balance=float(new_khata_balance),
+                        )
+                        queued = self._dispatch_invoice_whatsapp(
+                            customer, customer_phone, invoice, float(normalized_net), float(paid_amount),
+                            float(new_khata_balance), str(timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")), is_account_holder,
+                            items_summary=whatsapp_items_summary,
+                        )
+                    except Exception:
+                        queued = False
+                if not queued:
+                    try:
+                        queued = self._dispatch_invoice_whatsapp(
+                            customer,
+                            customer_phone,
+                            invoice,
+                            float(normalized_net),
+                            float(paid_amount),
+                            float(new_khata_balance),
+                            timestamp=str(timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                            is_account_holder=is_account_holder,
+                            items_summary=whatsapp_items_summary,
+                        )
+                    except Exception:
+                        queued = False
+                self._show_print_confirmation(customer, customer_phone, queued)
             except Exception as e:
-                QMessageBox.critical(self, "Print Error", f"Failed to print thermal receipt: {str(e)}")
+                QMessageBox.critical(self, "Printing Error", f"Failed to print:\n{str(e)}")
 
         else:
             a5_items = []
@@ -1450,8 +2157,43 @@ class SalesWindow(QWidget):
             success, msg = print_a5_invoice(sale_data)
             if not success:
                 QMessageBox.critical(self, "Print Error", msg)
-            else:
-                play_sale_complete_sound()
+                return
+            play_sale_complete_sound()
+            queued = False
+            if is_account_holder and customer_phone:
+                try:
+                    customer_message = build_invoice_whatsapp_message(
+                        customer_name=customer,
+                        invoice_no=invoice,
+                        date_time=str(timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                        shop_name=self._load_shop_info().get("business_name") or get_shop_metadata().get("shop_name") or "Business Name",
+                        total_bill=float(normalized_net),
+                        paid_amount=float(paid_amount),
+                        new_khata_balance=float(new_khata_balance),
+                    )
+                    queued = self._dispatch_invoice_whatsapp(
+                        customer, customer_phone, invoice, float(normalized_net), float(paid_amount),
+                        float(new_khata_balance), str(timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")), is_account_holder,
+                        items_summary=whatsapp_items_summary,
+                    )
+                except Exception:
+                    queued = False
+            if not queued:
+                try:
+                    queued = self._dispatch_invoice_whatsapp(
+                        customer,
+                        customer_phone,
+                        invoice,
+                        float(normalized_net),
+                        float(paid_amount),
+                        float(new_khata_balance),
+                        timestamp=str(timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                        is_account_holder=is_account_holder,
+                        items_summary=whatsapp_items_summary,
+                    )
+                except Exception:
+                    queued = False
+            self._show_print_confirmation(customer, customer_phone, queued)
 
     def _call_hw_manager(self, method_name: str, *args: Any, **kwargs: Any) -> bool:
         """Safely invoke a hardware-manager method without crashing the checkout flow."""

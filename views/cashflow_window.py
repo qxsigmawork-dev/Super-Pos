@@ -5,6 +5,7 @@ from datetime import datetime, time
 from pathlib import Path
 
 from utils.db_path_resolver import get_resource_path
+from db_helper import DB_PATH
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QGroupBox, QMessageBox, QGridLayout, QTableWidget,
@@ -18,9 +19,9 @@ from utils.auto_select_inputs import enable_auto_select, install_numeric_input_a
 
 class CashflowWindow(QWidget):
     """
-    Manages cashflow, session closing, and Z-Reports for Super Stationers & Sports.
+    Manages cashflow, session closing, and Z-Reports.
     """
-    DB_FILE = get_resource_path("super_pos.db")
+    DB_FILE = DB_PATH
     session_closed = Signal()
 
     def __init__(self, user_name="Admin", parent=None):
@@ -35,7 +36,7 @@ class CashflowWindow(QWidget):
     def _init_db(self):
         """Initializes the database and creates necessary tables."""
         try:
-            with sqlite3.connect(self.DB_FILE) as conn:
+            with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS sessions (

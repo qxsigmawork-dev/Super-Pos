@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -11,8 +12,8 @@ from PySide6.QtPrintSupport import QPrintDialog, QPrintPreviewDialog, QPrinter, 
 from PySide6.QtWidgets import QMessageBox
 
 try:
-    import win32print
-    import pywintypes
+    import win32print  # type: ignore[reportMissingModuleSource]
+    import pywintypes  # type: ignore[reportMissingModuleSource]
     WIN32_AVAILABLE = True
 except ImportError:
     WIN32_AVAILABLE = False
@@ -73,17 +74,17 @@ class HardwareManager:
 
         if printer_type == "label":
             if printer_name and normalized_name in available_printer_infos:
-                return QPrinter(available_printer_infos[normalized_name])
+                return QPrinter(available_printer_infos[normalized_name], QPrinter.PrinterMode.HighResolution)
 
             exact_label = available_printer_infos.get("label")
             if exact_label is not None:
-                return QPrinter(exact_label)
+                return QPrinter(exact_label, QPrinter.PrinterMode.HighResolution)
 
             label_matches = [info for name, info in available_printer_infos.items() if "label" in name]
             if label_matches:
-                return QPrinter(label_matches[0])
+                return QPrinter(label_matches[0], QPrinter.PrinterMode.HighResolution)
         elif printer_name and normalized_name in available_printer_infos:
-            return QPrinter(available_printer_infos[normalized_name])
+            return QPrinter(available_printer_infos[normalized_name], QPrinter.PrinterMode.HighResolution)
 
         if printer_name:
             available_names = ", ".join(sorted({info.printerName() for info in available_printer_infos.values()}))
@@ -418,8 +419,9 @@ class HardwareManager:
         copies: int = 1,
         show_price: bool = True,
         code_word: str = "",
-        label_width_mm: float = 50.0,
-        label_height_mm: float = 25.0,
+        label_width_mm: float = 30.0,
+        label_height_mm: float = 19.0,
+        preview_pixmap: QPixmap | None = None,
         # New optional font size overrides (integers)
         brand_font_size: int | None = None,
         product_font_size: int | None = None,
@@ -434,6 +436,35 @@ class HardwareManager:
             return False, ""
 
         try:
+            if preview_pixmap is None or preview_pixmap.isNull():
+                preview_width = max(1, int(float(label_width_mm) * 10))
+                preview_height = max(1, int(float(label_height_mm) * 10))
+                preview_pixmap = QPixmap(preview_width, preview_height)
+                preview_pixmap.fill(Qt.GlobalColor.white)
+                preview_painter = QPainter(preview_pixmap)
+                try:
+                    barcode_image = self._build_code128_image(
+                        str(barcode_data),
+                        max(1, min(int(barcode_width or preview_width - 80), preview_width - 20)),
+                        max(1, min(int(barcode_height or 25), preview_height - 20)),
+                    )
+                    self.draw_sticker_label(
+                        preview_painter,
+                        QRectF(0, 0, preview_width, preview_height),
+                        barcode_image,
+                        product_name,
+                        price,
+                        show_price=show_price,
+                        code_word=code_word,
+                        brand_text=brand_text,
+                        brand_font_size=brand_font_size,
+                        product_font_size=product_font_size,
+                        barcode_font_size=barcode_font_size,
+                        price_font_size=price_font_size,
+                    )
+                finally:
+                    preview_painter.end()
+
             printer = self.get_printer("label")
             printer_label = "label"
             if printer is None:
@@ -446,80 +477,37 @@ class HardwareManager:
                 QMessageBox.warning(None, "Print Cancelled", "Barcode printing was cancelled because no valid label or thermal printer was selected.")
                 return False, ""
 
-            # Barcode stickers are always exactly 50 mm x 25 mm.  Retain the
-            # legacy size arguments for callers, but deliberately do not let
-            # them change this printer/renderer contract.
-            del label_width_mm, label_height_mm
             printer_name = printer.printerName() if hasattr(printer, 'printerName') else printer_label
-            printer.setCopyCount(max(1, copies))
-            printer.setResolution(203)
-            page_size = QPageSize(QSizeF(50.0, 25.0), QPageSize.Unit.Millimeter)
-            printer.setPageSize(page_size)
-            printer.setPageMargins(QMarginsF(0, 0, 0, 0))
+            printer.setCopyCount(1)
+            printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
             printer.setFullPage(True)
 
-            # Target printer DPI for label rendering (simulate thermal printer)
-            TARGET_DPI = 203
-            # Calculate canvas pixel size from physical dimensions (50mm x 25mm)
-            label_w_mm = 50.0
-            label_h_mm = 25.0
-            width_px = max(1, int(round((label_w_mm / 25.4) * TARGET_DPI)))
-            height_px = max(1, int(round((label_h_mm / 25.4) * TARGET_DPI)))
-            canvas = QImage(width_px, height_px, QImage.Format.Format_ARGB32)
-            canvas.fill(Qt.GlobalColor.white)
-            canvas_painter = QPainter(canvas)
-            try:
-                # Use thermal-like rendering (no smoothing) inside draw_sticker_label
-                canvas_painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-                canvas_painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, False)
-                canvas_painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-                canvas_painter.setPen(QPen(Qt.GlobalColor.black))
-
-                # Build barcode image freshly for printing (do not reuse preview pixmap)
-                barcode_w = int(barcode_width or (canvas.width() - 80))
-                barcode_h = int(barcode_height or 102)
-                barcode_w = min(barcode_w, canvas.width() - 80)
-                barcode_h = min(barcode_h, canvas.height() - 58)
-                try:
-                    barcode_img = self._build_code128_image(barcode_data, barcode_w, barcode_h)
-                except Exception:
-                    import traceback
-                    traceback.print_exc()
-                    barcode_img = None
-
-                if barcode_img is None:
-                    QMessageBox.critical(None, "Print Error", "Failed to generate the barcode image for printing.")
-                    return False, ""
-
-                # Use centralized drawing routine so preview and printed output match
-                self.draw_sticker_label(
-                    canvas_painter,
-                    QRectF(0, 0, canvas.width(), canvas.height()),
-                    barcode_img,
-                    product_name,
-                    price,
-                    show_price=show_price,
-                    code_word=code_word,
-                    brand_text=brand_text,
-                    brand_font_size=brand_font_size,
-                    product_font_size=product_font_size,
-                    barcode_font_size=barcode_font_size,
-                    price_font_size=price_font_size,
-                )
-            finally:
-                canvas_painter.end()
-
+            copies = max(1, int(copies))
             painter = QPainter()
             if not painter.begin(printer):
                 QMessageBox.critical(None, "Print Error", "Could not start painting on the selected printer. It might be offline or misconfigured.")
                 return False, ""
             try:
-                # The 400x200 canvas maps directly to the 203-DPI 50x25 mm
-                # viewport.  Do not apply an additional aspect-ratio transform.
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-                painter.drawImage(printer.pageRect(QPrinter.Unit.DevicePixel), canvas)
+                full_rect = printer.pageRect(QPrinter.Unit.DevicePixel).toRect()
+                if full_rect.width() <= 0 or full_rect.height() <= 0:
+                    QMessageBox.critical(None, "Print Error", "The Windows printer returned an invalid native page size.")
+                    return False, ""
+                max_w = max(1, full_rect.width() - 4)
+                max_h = max(1, int(full_rect.height() * 0.90))
+                for copy_index in range(copies):
+                    if copy_index > 0:
+                        printer.newPage()
+                    if preview_pixmap and not preview_pixmap.isNull():
+                        scaled_pixmap = preview_pixmap.scaled(
+                            max_w,
+                            max_h,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                        painter.drawPixmap(2, 2, scaled_pixmap)
+                    else:
+                        QMessageBox.critical(None, "Print Error", "The sticker preview image is unavailable for printing.")
+                        return False, ""
             finally:
                 painter.end()
 

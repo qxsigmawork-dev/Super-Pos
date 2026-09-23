@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import os
 import time
-import cv2
 import json
-import shiboken6
 from datetime import datetime
+
+try:
+    import cv2
+except ImportError:  # Optional camera dependency not installed in this rollback environment
+    cv2 = None
+
+import shiboken6
 from pathlib import Path
 from typing import Optional
+
+from services.cctv_service import build_rtsp_candidates, ping_dvr, set_rtsp_capture_environment
 
 from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer
 from PySide6.QtGui import QImage, QPixmap
@@ -27,6 +34,8 @@ class VideoCaptureThread(QThread):
     status = Signal(str)
 
     def __init__(self, rtsp_url: str, parent=None):
+        if cv2 is None:
+            raise RuntimeError("OpenCV is not installed; Dahua camera support is unavailable.")
         super().__init__(parent)
         self.rtsp_url = rtsp_url
         self._running = False
@@ -35,13 +44,13 @@ class VideoCaptureThread(QThread):
     def run(self) -> None:
         self._running = True
         reconnect_delay = 2.0
+        set_rtsp_capture_environment()
         while self._running:
             try:
                 if self._cap is None or not self._cap.isOpened():
-                    # Try to open capture (use FFMPEG backend if available)
                     self.status.emit("Connecting...")
                     self._cap = cv2.VideoCapture(self.rtsp_url, cv2.CAP_FFMPEG)
-                    # Low-latency flags where supported
+                    self._cap.setExceptionMode(True)
                     try:
                         self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                     except Exception:
@@ -55,7 +64,6 @@ class VideoCaptureThread(QThread):
                 ret, frame = self._cap.read()
                 if not ret or frame is None:
                     self.status.emit("Camera Reconnecting...")
-                    # Release and attempt reconnect
                     try:
                         self._cap.release()
                     except Exception:
@@ -64,20 +72,29 @@ class VideoCaptureThread(QThread):
                     time.sleep(reconnect_delay)
                     continue
 
-                # Convert BGR -> RGB
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 h, w, ch = rgb.shape
                 bytes_per_line = ch * w
                 qimg = QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
                 qimg = qimg.copy()
                 self.frame_ready.emit(qimg)
-                # Mark healthy
                 self.status.emit("Connected")
-
-                # small sleep to avoid hammering CPU; keep it minimal for low-latency
                 time.sleep(0.01)
+            except socket.timeout:
+                self.status.emit("Camera IP unreachable across router subnet")
+                try:
+                    if self._cap:
+                        self._cap.release()
+                except Exception:
+                    pass
+                self._cap = None
+                time.sleep(reconnect_delay)
             except Exception as exc:
-                self.status.emit(f"Error: {exc}")
+                msg = str(exc)
+                if "unreachable" in msg.lower() or "timeout" in msg.lower() or "network" in msg.lower():
+                    self.status.emit("Camera IP unreachable across router subnet")
+                else:
+                    self.status.emit(f"Error: {exc}")
                 try:
                     if self._cap:
                         self._cap.release()
@@ -86,7 +103,6 @@ class VideoCaptureThread(QThread):
                 self._cap = None
                 time.sleep(reconnect_delay)
 
-        # cleanup
         try:
             if self._cap:
                 self._cap.release()
@@ -150,6 +166,10 @@ class CameraSettingsDialog(QDialog):
         self.test_btn.clicked.connect(self._test_connection)
         layout.addRow(self.test_btn)
 
+        self.ping_btn = QPushButton("📡 Ping DVR")
+        self.ping_btn.clicked.connect(self._ping_dvr)
+        layout.addRow(self.ping_btn)
+
         # Dialog buttons
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
@@ -157,6 +177,20 @@ class CameraSettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addRow(buttons)
+
+    def _ping_dvr(self) -> None:
+        """Check whether the DVR/NVR is reachable across current router/subnet boundaries."""
+        ip = self.ip_input.text().strip()
+        port = self.port_input.value()
+        if not ip:
+            QMessageBox.warning(self, "Validation", "Please enter DVR/NVR IP address.")
+            return
+
+        ok, message = ping_dvr(ip, port, timeout=1.5)
+        if ok:
+            QMessageBox.information(self, "DVR Reachability", f"✅ DVR reachable at {ip}:{port}.\n\n{message}")
+        else:
+            QMessageBox.warning(self, "DVR Reachability", f"⚠ {message}\n\nCheck router routing, subnet mismatch, or firewall rules before starting the stream.")
 
     def _test_connection(self) -> None:
         """Test RTSP connection with current settings."""
@@ -169,13 +203,17 @@ class CameraSettingsDialog(QDialog):
             QMessageBox.warning(self, "Validation", "Please enter DVR/NVR IP address.")
             return
 
-        # Try to connect to channel 1
-        rtsp_url = f"rtsp://{username}:{password}@{ip}:{port}/cam/realmonitor?channel=1&subtype=0"
+        ok, message = ping_dvr(ip, port, timeout=1.5)
+        if not ok:
+            QMessageBox.warning(self, "Network Check", f"Camera IP unreachable across router subnet\n\n{message}")
+            return
 
+        rtsp_urls = build_rtsp_candidates(ip, port, username, password, 1)
+        msg = "\n\n".join(rtsp_urls)
         QMessageBox.information(
             self,
             "Test Connection",
-            f"Testing connection to:\n{rtsp_url}\n\nThis will be tested when you click Connect in the main window.",
+            f"Reachability OK. Trying these fallback RTSP URLs:\n\n{msg}",
         )
 
     def get_config(self) -> dict:
@@ -320,19 +358,25 @@ class DahuaCameraWidget(QWidget):
         self.channel_combo.blockSignals(False)
 
     def _generate_rtsp_url(self, channel: int) -> Optional[str]:
-        """Generate RTSP URL from camera config."""
+        """Generate the most reliable RTSP URL from camera config, with dual fallbacks."""
         if not self.camera_config:
             return None
-        
+
         ip = self.camera_config.get("ip")
         port = self.camera_config.get("port", 554)
         username = self.camera_config.get("username", "admin")
         password = self.camera_config.get("password", "")
-        
+
         if not ip:
             return None
-        
-        return f"rtsp://{username}:{password}@{ip}:{port}/cam/realmonitor?channel={channel}&subtype=0"
+
+        candidates = build_rtsp_candidates(ip, port, username, password, channel)
+        reachable = None
+        for candidate in candidates:
+            if ping_dvr(ip, port, timeout=1.0)[0]:
+                reachable = candidate
+                break
+        return reachable or candidates[0]
 
     def set_rtsp_url(self, url_template: str) -> None:
         """(Deprecated) Set an RTSP URL template. Use camera_config.json instead."""
@@ -594,14 +638,14 @@ class DahuaCameraWidget(QWidget):
             pix = QPixmap.fromImage(qimg)
             target = self.video_label.size()
             if target.width() > 0 and target.height() > 0:
-                scaled = pix.scaled(target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                scaled = pix.scaled(target, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
                 self.video_label.setPixmap(scaled)
-        
+
         elif self._view_mode == "grid" and channel in self.grid_labels:
             pix = QPixmap.fromImage(qimg)
             target = self.grid_labels[channel].size()
             if target.width() > 0 and target.height() > 0:
-                scaled = pix.scaled(target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                scaled = pix.scaled(target, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
                 self.grid_labels[channel].setPixmap(scaled)
 
     def _on_status(self, channel: int, text: str) -> None:

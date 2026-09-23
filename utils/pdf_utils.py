@@ -22,7 +22,7 @@ def _resolve_page_size(page_size: str | QPageSize | None) -> QPageSize:
 
 def render_html_to_printer(html_content: str, printer: QPrinter, title: str = "Document", margin_mm: float = 8.0) -> QTextDocument:
     """Render HTML content to a QPrinter using crisp A5-safe styling and QTextDocument."""
-    printer.setCreator("Super Stationers & Sports")
+    printer.setCreator("Business Name")
     printer.setDocName(title or "Document")
     printer.setPageMargins(QMarginsF(margin_mm, margin_mm, margin_mm, margin_mm))
 
@@ -79,7 +79,7 @@ def render_html_to_printer(html_content: str, printer: QPrinter, title: str = "D
     """)
     document.setHtml(html_content)
     document.setPageSize(QSizeF(printer.pageRect(QPrinter.Unit.Point).size()))
-    document.setTextWidth(printer.pageRect(QPrinter.Unit.Point).width())
+    document.setTextWidth(printer.pageRect(QPrinter.DevicePixel).width() * 0.88)
     document.print_(printer)
     return document
 
@@ -100,7 +100,7 @@ def export_html_to_pdf(html_content: str, output_path: str | Path, title: str = 
     page_layout.setMargins(QMarginsF(8, 8, 8, 8))
     printer.setPageLayout(page_layout)
     printer.setResolution(300)
-    printer.setCreator("Super Stationers & Sports")
+    printer.setCreator("Business Name")
     printer.setDocName(title or "Document")
 
     render_html_to_printer(html_content, printer, title=title, margin_mm=8.0)

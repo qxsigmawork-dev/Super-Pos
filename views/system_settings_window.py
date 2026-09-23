@@ -60,7 +60,7 @@ class GeminiTestWorker(QThread):
 
 class SystemSettingsWindow(QWidget):
     """
-    A comprehensive system settings module for Super Stationers & Sports.
+    A comprehensive system settings module.
     Allows configuration of shop metadata, hardware, sales rules, and backups.
     Settings are persisted to a JSON file.
     """
@@ -68,13 +68,13 @@ class SystemSettingsWindow(QWidget):
     CONFIG_FILE = Path(__file__).resolve().parent.parent / "config.json"
 
     DEFAULT_SETTINGS = {
-        "shop_name": "Super Stationers & Sports",
+        "shop_name": "Business Name",
         "branch_name": "LALAMUSA",
         "phone_numbers": "",
         "address": "",
         "receipt_header": "",
         "receipt_footer": "Goods once sold cannot be returned or exchanged.",
-        "thermal_printer": "A6S",
+        "thermal_printer_name": "A6S",
         "label_printer": "A6S",
         "thermal_paper_size": "80mm",
         "a5_printer": "HP LaserJet 1018",
@@ -91,11 +91,13 @@ class SystemSettingsWindow(QWidget):
         "backup_frequency": "On Session Close",
         "theme": "Dark Theme",
         "gemini_api_key": "",
-        "gemini_active_model": "gemini-1.5-flash",
+        "gemini_active_model": "gemini-3.7-flash",
     }
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, db_manager=None, branding_callback=None):
         super().__init__(parent)
+        self.db = db_manager
+        self.branding_callback = branding_callback
         self._init_ui()
         self._load_settings()
 
@@ -161,9 +163,11 @@ class SystemSettingsWindow(QWidget):
     def _create_shop_tab(self):
         """Creates the 'Shop Metadata' tab."""
         widget = QWidget()
-        layout = QFormLayout(widget)
-        layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
-        layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        layout = QVBoxLayout(widget)
+        profile_group = QGroupBox("Business Profile")
+        profile_layout = QFormLayout(profile_group)
+        profile_layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
+        profile_layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
 
         self.shop_name_input = QLineEdit()
         self.branch_name_input = QLineEdit()
@@ -174,12 +178,18 @@ class SystemSettingsWindow(QWidget):
         self.receipt_footer_input = QTextEdit()
         self.receipt_footer_input.setFixedHeight(80)
 
-        layout.addRow("Business Name:", self.shop_name_input)
-        layout.addRow("Branch / Location:", self.branch_name_input)
-        layout.addRow("Contact Phone Numbers:", self.phone_numbers_input)
-        layout.addRow("Shop Address:", self.address_input)
-        layout.addRow("Receipt Header Note:", self.receipt_header_input)
-        layout.addRow("Custom Receipt Footer:", self.receipt_footer_input)
+        profile_layout.addRow("Shop Name:", self.shop_name_input)
+        profile_layout.addRow("Tagline / City:", self.branch_name_input)
+        profile_layout.addRow("Phone Number:", self.phone_numbers_input)
+        profile_layout.addRow("Receipt Footer Note:", self.receipt_footer_input)
+        layout.addWidget(profile_group)
+
+        details_group = QGroupBox("Additional Receipt Details")
+        details_layout = QFormLayout(details_group)
+        details_layout.addRow("Shop Address:", self.address_input)
+        details_layout.addRow("Receipt Header Note:", self.receipt_header_input)
+        layout.addWidget(details_group)
+        layout.addStretch()
         
         return widget
 
@@ -224,6 +234,10 @@ class SystemSettingsWindow(QWidget):
         thermal_layout.addRow("Select Thermal Printer:", self.thermal_printer_combo)
         thermal_layout.addRow("Select Label Printer:", self.label_printer_combo)
         thermal_layout.addRow("Paper Size:", self.thermal_paper_size_combo)
+
+        self.btn_customize_thermal_layout = QPushButton("🎨 Customize Thermal Receipt Layout (Live Preview)")
+        self.btn_customize_thermal_layout.clicked.connect(self._open_thermal_designer)
+        thermal_layout.addRow("", self.btn_customize_thermal_layout)
         
         # A5 Printer Group
         a5_group = QGroupBox("A5 Page Printer Settings (for Invoices)")
@@ -336,6 +350,15 @@ class SystemSettingsWindow(QWidget):
         layout.addWidget(ai_group)
         layout.addStretch()
         return widget
+
+    def _open_thermal_designer(self):
+        """Open the live thermal receipt designer from the printer settings section."""
+        try:
+            from views.thermal_designer_dialog import ThermalReceiptDesigner
+            dialog = ThermalReceiptDesigner(self.db if hasattr(self, "db") else None, parent=self)
+            dialog.exec()
+        except Exception as exc:  # pragma: no cover - UI-only fallback
+            QMessageBox.critical(self, "Thermal Designer Error", f"Unable to open thermal designer: {exc}")
 
     def _toggle_gemini_key_visibility(self):
         if self.txt_gemini_key.echoMode() == QLineEdit.Password:
@@ -475,7 +498,7 @@ class SystemSettingsWindow(QWidget):
             "address": self.address_input.text(),
             "receipt_header": self.receipt_header_input.toPlainText(),
             "receipt_footer": self.receipt_footer_input.toPlainText(),
-            "thermal_printer": self.thermal_printer_combo.currentText(),
+            "thermal_printer_name": self.thermal_printer_combo.currentText(),
             "label_printer": self.label_printer_combo.currentText(),
             "thermal_paper_size": self.thermal_paper_size_combo.currentText(),
             "a5_printer": self.a5_printer_combo.currentText(),
@@ -492,7 +515,7 @@ class SystemSettingsWindow(QWidget):
             "backup_frequency": self.backup_frequency_combo.currentText(),
             "theme": self.theme_combo.currentText(),
             "gemini_api_key": self.txt_gemini_key.text().strip() if hasattr(self, "txt_gemini_key") else "",
-            "gemini_active_model": self._active_model_name() if hasattr(self, "_active_model_name") else "gemini-1.5-flash",
+            "gemini_active_model": self._active_model_name() if hasattr(self, "_active_model_name") else "gemini-3.7-flash",
         }
 
     def _active_model_name(self):
@@ -501,11 +524,11 @@ class SystemSettingsWindow(QWidget):
             from services.ai_base_service import attach_db_settings
             conn = get_db_connection()
             conn = attach_db_settings(conn)
-            value = str(conn.get_setting("gemini_active_model", "gemini-1.5-flash")).strip()
+            value = str(conn.get_setting("gemini_active_model", "gemini-3.7-flash")).strip()
             conn.close()
-            return value or "gemini-1.5-flash"
+            return value if value in get_gemini_model_candidates() else get_gemini_model_candidates()[0]
         except Exception:
-            return "gemini-1.5-flash"
+            return "gemini-3.7-flash"
 
     def _populate_ui_from_settings(self, settings):
         """Populates the UI fields from a settings dictionary."""
@@ -515,8 +538,9 @@ class SystemSettingsWindow(QWidget):
         self.address_input.setText(settings["address"])
         self.receipt_header_input.setPlainText(settings["receipt_header"])
         self.receipt_footer_input.setPlainText(settings["receipt_footer"])
-        self.thermal_printer_combo.setCurrentText(settings["thermal_printer"])
-        self.label_printer_combo.setCurrentText(settings.get("label_printer", settings["thermal_printer"]))
+        thermal_printer_name = settings.get("thermal_printer_name") or settings.get("thermal_printer") or settings.get("receipt_printer", "")
+        self.thermal_printer_combo.setCurrentText(thermal_printer_name)
+        self.label_printer_combo.setCurrentText(settings.get("label_printer", thermal_printer_name))
         self.thermal_paper_size_combo.setCurrentText(settings["thermal_paper_size"])
         self.a5_printer_combo.setCurrentText(settings["a5_printer"])
         self.a5_orientation_combo.setCurrentText(settings["a5_orientation"])
@@ -541,6 +565,13 @@ class SystemSettingsWindow(QWidget):
             if self.CONFIG_FILE.exists():
                 with open(self.CONFIG_FILE, 'r', encoding='utf-8') as f:
                     settings = json.load(f)
+                    # Migrate the former config key without losing the saved printer.
+                    if not settings.get("thermal_printer_name"):
+                        settings["thermal_printer_name"] = (
+                            settings.get("thermal_printer")
+                            or settings.get("receipt_printer")
+                            or self.DEFAULT_SETTINGS["thermal_printer_name"]
+                        )
                     for key, value in self.DEFAULT_SETTINGS.items():
                         settings.setdefault(key, value)
             else:
@@ -548,13 +579,20 @@ class SystemSettingsWindow(QWidget):
                 Path(settings["backup_path"]).mkdir(parents=True, exist_ok=True)
 
             try:
-                from utils.db_path_resolver import get_db_connection
-                from services.ai_base_service import attach_db_settings
-                conn = get_db_connection()
-                conn = attach_db_settings(conn)
-                settings["gemini_api_key"] = conn.get_setting("gemini_api_key", settings.get("gemini_api_key", ""))
-                settings["gemini_active_model"] = conn.get_setting("gemini_active_model", settings.get("gemini_active_model", "gemini-1.5-flash"))
-                conn.close()
+                db = self.db
+                owns_db = db is None
+                if db is None:
+                    from utils.db_path_resolver import get_db_connection
+                    from services.ai_base_service import attach_db_settings
+                    db = attach_db_settings(get_db_connection())
+                settings["shop_name"] = db.get_setting("shop_name", settings.get("shop_name", "Business Name"))
+                settings["branch_name"] = db.get_setting("shop_city", settings.get("branch_name", "LALAMUSA"))
+                settings["phone_numbers"] = db.get_setting("phone_number", settings.get("phone_numbers", ""))
+                settings["receipt_footer"] = db.get_setting("receipt_footer", settings.get("receipt_footer", ""))
+                settings["gemini_api_key"] = db.get_setting("gemini_api_key", settings.get("gemini_api_key", ""))
+                settings["gemini_active_model"] = db.get_setting("gemini_active_model", settings.get("gemini_active_model", "gemini-3.7-flash"))
+                if owns_db:
+                    db.connection.close()
             except Exception:
                 pass
 
@@ -571,20 +609,30 @@ class SystemSettingsWindow(QWidget):
                 json.dump(current_settings, f, indent=4)
 
             try:
-                from utils.db_path_resolver import get_db_connection
-                conn = get_db_connection()
-                from services.ai_base_service import attach_db_settings
-                conn = attach_db_settings(conn)
+                db = self.db
+                owns_db = db is None
+                if db is None:
+                    from utils.db_path_resolver import get_db_connection
+                    from database.db_manager import DatabaseManager
+                    db = DatabaseManager(get_db_connection())
+                db.set_setting("thermal_printer_name", current_settings["thermal_printer_name"])
+                db.set_setting("shop_name", current_settings["shop_name"])
+                db.set_setting("shop_city", current_settings["branch_name"])
+                db.set_setting("phone_number", current_settings["phone_numbers"])
+                db.set_setting("receipt_footer", current_settings["receipt_footer"])
                 if "gemini_api_key" in current_settings:
-                    conn.set_setting("gemini_api_key", current_settings["gemini_api_key"])
+                    db.set_setting("gemini_api_key", current_settings["gemini_api_key"])
                 if "gemini_active_model" in current_settings:
-                    conn.set_setting("gemini_active_model", current_settings["gemini_active_model"])
-                conn.close()
+                    db.set_setting("gemini_active_model", current_settings["gemini_active_model"])
+                if owns_db:
+                    db.connection.close()
             except Exception:
                 pass
 
             QMessageBox.information(self, "Success", "All settings have been saved successfully.")
             self.settings_saved.emit()
+            if self.branding_callback is not None:
+                self.branding_callback()
         except IOError as e:
             QMessageBox.critical(self, "Save Error", f"Could not save settings file: {e}")
 

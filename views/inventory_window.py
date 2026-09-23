@@ -1,4 +1,4 @@
-"""Inventory manager for Super Stationers and Sports."""
+"""Inventory manager for the configured business."""
 from __future__ import annotations
 
 import random
@@ -7,15 +7,23 @@ import sqlite3
 import traceback
 from pathlib import Path
 
+try:
+    import pandas as pd
+except ImportError:  # pragma: no cover - runtime fallback for environments without pandas
+    pd = None
+
+from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
+from database.db_manager import DatabaseManager
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
+    QAbstractItemView, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
     QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from utils.auto_select_inputs import install_numeric_input_auto_select
+from utils.smart_search import SmartSearchEngine
 from utils.whatsapp_service import send_whatsapp_message
 from views.ai_bill_scanner import AIBillScannerDialog
 
@@ -27,16 +35,18 @@ class InventoryWindow(QWidget):
         super().__init__(parent)
         install_numeric_input_auto_select()
         if database is None:
-            database = get_resource_path("super_pos.db")
+            database = DB_PATH
         self.connection = database if isinstance(database, sqlite3.Connection) else sqlite3.connect(str(database))
         self.connection.row_factory = sqlite3.Row
-        
+        self.db_manager = DatabaseManager(self.connection)
+
         # Debounce timer for search to prevent lag
         self.search_timer = QTimer()
         self.search_timer.setSingleShot(True)
         self.search_timer.timeout.connect(self.load_inventory)
         
         self._ensure_schema()
+        self._refresh_product_cache()
         self._build_ui()
         self.load_categories()
         self.load_inventory()
@@ -58,6 +68,21 @@ class InventoryWindow(QWidget):
     def _database_available(self) -> bool:
         """Return whether this view still owns an open database connection."""
         return getattr(self, "connection", None) is not None
+
+    def _refresh_product_cache(self) -> None:
+        """Load products once; live search then runs entirely in memory."""
+        if not self._database_available():
+            self.cached_products = []
+        else:
+            self.cached_products = self.connection.execute(
+                """SELECT id, COALESCE(barcode, '') AS barcode, COALESCE(name, '') AS name,
+                          COALESCE(category, 'General') AS category, COALESCE(location, '') AS location,
+                          COALESCE(buy_price, 0) AS buy_price, COALESCE(retail_price, 0) AS retail_price,
+                          COALESCE(wholesale_price, 0) AS wholesale_price, COALESCE(stock, 0) AS stock,
+                          COALESCE(minimum_alert_level, 0) AS minimum_alert_level FROM products
+                   ORDER BY name COLLATE NOCASE"""
+            ).fetchall()
+        self.smart_search = SmartSearchEngine(self.cached_products)
 
     def _barcode_exists(self, barcode: str) -> bool:
         if not self._database_available() or not barcode:
@@ -127,7 +152,8 @@ class InventoryWindow(QWidget):
         self.connection.commit()
 
     def _build_ui(self) -> None:
-        self.setWindowTitle("Stock Manager | Super Stationers and Sports")
+        shop_name = str(__import__('database.db_manager', fromlist=['get_shop_metadata']).get_shop_metadata().get('shop_name') or 'Business Name')
+        self.setWindowTitle(f"Stock Manager | {shop_name}")
         self.setMinimumSize(1200, 720)
         self.setStyleSheet("""
             QWidget { background:#F8FAFC; color:#1E293B; font-family:'Segoe UI'; font-size:13px; }
@@ -149,7 +175,7 @@ class InventoryWindow(QWidget):
             QTabBar::tab:selected { background:#FFFFFF; color:#2563EB; font-weight:800; }
         """)
         root = QVBoxLayout(self); root.setContentsMargins(18, 16, 18, 18); root.setSpacing(12)
-        title = QLabel("STOCK MANAGER  //  SUPER STATIONERS & SPORTS"); title.setObjectName("title"); root.addWidget(title)
+        title = QLabel(f"STOCK MANAGER  //  {str(__import__('database.db_manager', fromlist=['get_shop_metadata']).get_shop_metadata().get('shop_name') or 'BUSINESS NAME').upper()}"); title.setObjectName("title"); root.addWidget(title)
         self.tabs = QTabWidget()
         self.tabs.addTab(self._inventory_tab(), "Inventory Control")
         self.tabs.addTab(self._alerts_tab(), "Low Stock Alerts")
@@ -169,7 +195,7 @@ class InventoryWindow(QWidget):
         grid.addWidget(self.search_input, 1, 0); grid.addWidget(self.category_filter, 1, 1); layout.addWidget(panel)
         self.inventory_table = self._product_table(); self.inventory_table.itemSelectionChanged.connect(self.populate_selected_product); layout.addWidget(self.inventory_table, 1)
         actions = QFrame(); actions.setObjectName("panel"); buttons = QHBoxLayout(actions)
-        for text, method, danger in (("Add Item", self.add_item, False), ("Update Selected", self.update_selected_item, False), ("Delete Selected", self.delete_selected_item, True), ("Clear Form", self.clear_product_form, False)):
+        for text, method, danger in (("Add Item", self.add_item, False), ("Import Excel", self.import_excel_products, False), ("Download Sample Template", self.download_sample_template, False), ("Update Selected", self.update_selected_item, False), ("Delete Selected", self.delete_selected_item, True), ("Clear Form", self.clear_product_form, False)):
             button = QPushButton(text); button.clicked.connect(method)
             if danger: button.setObjectName("dangerButton")
             buttons.addWidget(button)
@@ -189,8 +215,8 @@ class InventoryWindow(QWidget):
         self.buy_price_input = self._number_input(0); self.retail_price_input = self._number_input(0); self.wholesale_price_input = self._number_input(0)
         self.discount_input = self._number_input(0); self.discount_input.setSuffix(" %"); self.discount_input.setSingleStep(0.25)
         self.stock_input = self._number_input(-9999999); self.minimum_alert_input = self._number_input(0)
-        self.retail_price_input.valueChanged.connect(self._auto_calculate_wholesale_price)
-        self.discount_input.valueChanged.connect(self._auto_calculate_wholesale_price)
+        self.retail_price_input.valueChanged.connect(self._update_visual_discount)
+        self.wholesale_price_input.valueChanged.connect(self._update_visual_discount)
         widgets = [("PRODUCT ID", self.product_id_label), ("BARCODE", self.barcode_input), ("ITEM NAME", self.item_name_input), ("CATEGORY", self.category_input), ("ITEM LOCATION / RACK (OPTIONAL)", self.location_input), ("BRAND", self.brand_input), ("SUPPLIER NAME", self.supplier_name_input), ("SUPPLIER PHONE", self.supplier_phone_input), ("BUY PRICE", self.buy_price_input), ("RETAIL PRICE", self.retail_price_input), ("DISCOUNT %", self.discount_input), ("WHOLESALE PRICE", self.wholesale_price_input), ("CURRENT STOCK", self.stock_input), ("MINIMUM ALERT LEVEL", self.minimum_alert_input)]
         for index, (label, widget) in enumerate(widgets):
             col, row = index % 4, (index // 4) * 2
@@ -275,20 +301,18 @@ class InventoryWindow(QWidget):
     def _number_input(minimum: float) -> QDoubleSpinBox:
         box = QDoubleSpinBox(); box.setRange(minimum, 9_999_999); box.setDecimals(2); return box
 
-    def _auto_calculate_wholesale_price(self) -> None:
+    def _update_visual_discount(self, _value: float = 0.0) -> None:
         try:
             retail = float(self.retail_price_input.value())
         except (ValueError, TypeError):
             retail = 0.0
         try:
-            discount_pct = float(self.discount_input.value())
+            wholesale = float(self.wholesale_price_input.value())
         except (ValueError, TypeError):
-            discount_pct = 0.0
-        discount_pct = max(0.0, min(discount_pct, 100.0))
-        wholesale = max(0.0, retail - (retail * (discount_pct / 100.0)))
-        self.wholesale_price_input.blockSignals(True)
-        self.wholesale_price_input.setValue(wholesale)
-        self.wholesale_price_input.blockSignals(False)
+            wholesale = 0.0
+        discount_pct = round(((retail - wholesale) / retail) * 100, 2) if retail > 0 and wholesale > 0 and retail >= wholesale else 0.0
+        self.discount_input.setDecimals(1 if discount_pct % 1 else 0)
+        self.discount_input.setValue(discount_pct)
 
     def _tokenize_search_query(self, search_input: str) -> list[str]:
         """
@@ -318,17 +342,8 @@ class InventoryWindow(QWidget):
         # Get current search term
         term = self.search_input.text().strip()
         
-        # Get tokenized version to check if we should show limited results
-        tokens = self._tokenize_search_query(term)
-        
-        # For very short searches (empty or 1 token), apply limit and search immediately
-        # For longer searches, wait 300ms to avoid lag during typing
-        if len(tokens) <= 1:
-            # Immediate search for short terms (shows top 50-100 items)
-            self.load_inventory(limit=100)
-        else:
-            # Debounce: wait 300ms before searching
-            self.search_timer.start(300)
+        # Matching is in memory, so update on every keystroke without a SQLite query.
+        self.load_inventory(limit=100 if not term else None)
     
     def _on_search_return_pressed(self) -> None:
         """Handler for Enter/Return key - bypass timer for instant barcode scan."""
@@ -438,45 +453,16 @@ class InventoryWindow(QWidget):
             search_term = self.search_input.text().strip()
             category = self.category_filter.currentText().strip()
             
-            # Use smart regex tokenizer to handle character-number combinations
-            search_tokens = self._tokenize_search_query(search_term) if search_term else []
-            
-            query = """
-                SELECT id, COALESCE(barcode, '') AS barcode, COALESCE(name, '') AS name,
-                       COALESCE(category, 'General') AS category,
-                       COALESCE(location, '') AS location,
-                       COALESCE(buy_price, 0) AS buy_price,
-                       COALESCE(retail_price, 0) AS retail_price,
-                       COALESCE(wholesale_price, 0) AS wholesale_price,
-                       COALESCE(stock, 0) AS stock,
-                       COALESCE(minimum_alert_level, 0) AS minimum_alert_level
-                FROM products
-            """
-            parameters = []
-            conditions = []
-            
-            # Build conditions for each token - ALL must match (AND logic)
-            if search_tokens:
-                for token in search_tokens:
-                    conditions.append("(LOWER(name) LIKE ? OR LOWER(COALESCE(barcode, '')) LIKE ? OR CAST(id AS TEXT) LIKE ?)")
-                    parameters.extend([f"%{token}%"] * 3)
-            
+            products = self.smart_search.search(search_term, limit=limit)
             if category and category != "All Categories":
-                conditions.append("COALESCE(category, 'General') = ?")
-                parameters.append(category)
-            
-            if conditions:
-                query += " WHERE " + " AND ".join(conditions)
-            
-            # Add ordering and limit to results
-            query += " ORDER BY name COLLATE NOCASE"
-            if limit:
-                query += f" LIMIT {limit}"
-            
-            products = self.connection.execute(query, parameters).fetchall()
+                products = [product for product in products if str(product["category"] or "General") == category]
             self._populate_product_table(self.inventory_table, products)
-            self.load_alerts()
-            self.load_bundle_products()
+            # These auxiliary tables are independent of search text.  Loading them
+            # once avoids extra SQLite work for every character typed.
+            if not getattr(self, "_inventory_aux_loaded", False):
+                self.load_alerts()
+                self.load_bundle_products()
+                self._inventory_aux_loaded = True
         except Exception:
             print("Failed to load Stock Manager products:")
             traceback.print_exc()
@@ -531,7 +517,7 @@ class InventoryWindow(QWidget):
         self.product_id_label.setText(f"ID: {product['id']}"); self.product_id_label.setProperty("product_id", product["id"])
         self.barcode_input.setText(product["barcode"] or ""); self.item_name_input.setText(product["name"]); self.category_input.setCurrentText(product["category"])
         self.location_input.setText(product["location"] or ""); self.brand_input.setText(product["brand"] or ""); self.supplier_name_input.setText(product["supplier_name"] or ""); self.supplier_phone_input.setText(product["supplier_phone"] or "")
-        self.buy_price_input.setValue(float(product["buy_price"])); self.retail_price_input.setValue(float(product["retail_price"])); self.wholesale_price_input.setValue(float(product["wholesale_price"])); self.stock_input.setValue(float(product["stock"])); self.minimum_alert_input.setValue(float(product["min_stock_alert"] if "min_stock_alert" in product.keys() else (product["minimum_alert_level"] if "minimum_alert_level" in product.keys() else 0)))
+        self.buy_price_input.setValue(float(product["buy_price"])); self.retail_price_input.setValue(float(product["retail_price"])); self.wholesale_price_input.setValue(float(product["wholesale_price"])); self._update_visual_discount(); self.stock_input.setValue(float(product["stock"])); self.minimum_alert_input.setValue(float(product["min_stock_alert"] if "min_stock_alert" in product.keys() else (product["minimum_alert_level"] if "minimum_alert_level" in product.keys() else 0)))
 
     def _values(self) -> dict:
         return {"barcode": self.barcode_input.text().strip(), "name": self.item_name_input.text().strip(), "category": self.category_input.currentText().strip() or "General", "location": self.location_input.text().strip() or None, "brand": self.brand_input.text().strip(), "supplier_name": self.supplier_name_input.text().strip(), "supplier_phone": self.supplier_phone_input.text().strip(), "buy": self.buy_price_input.value(), "retail": self.retail_price_input.value(), "wholesale": self.wholesale_price_input.value(), "stock": self.stock_input.value(), "minimum": self.minimum_alert_input.value()}
@@ -549,6 +535,174 @@ class InventoryWindow(QWidget):
         if self._duplicate_barcode(values["barcode"], excluded_id):
             QMessageBox.critical(self, "Duplicate Barcode", "Error: Duplicate Barcode detected! This barcode is already assigned to another product."); return False
         return True
+
+    def download_sample_template(self) -> None:
+        """Export a CSV template showing the exact column names expected by the Excel import flow."""
+        if pd is None:
+            QMessageBox.critical(
+                self,
+                "Missing pandas",
+                "pandas is not installed. Please install it to use the Excel import feature.",
+            )
+            return
+
+        sample = pd.DataFrame(
+            [
+                {
+                    "Barcode": "SKU-1001",
+                    "Product Name": "A4 Notebook",
+                    "Category": "Stationery",
+                    "Purchase Price": 95.00,
+                    "Sale Price": 150.00,
+                    "Stock": 25,
+                }
+            ]
+        )
+        default_path = "superpos_product_import_template.csv"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Product Import Template",
+            default_path,
+            "CSV Files (*.csv)",
+        )
+        if not file_path:
+            return
+
+        try:
+            sample.to_csv(file_path, index=False)
+        except Exception as exc:  # pragma: no cover - user-facing export error path
+            QMessageBox.critical(self, "Template Export Failed", f"Could not save sample template.\n{exc}")
+            return
+
+        QMessageBox.information(
+            self,
+            "Template Ready",
+            f"Sample template saved successfully to:\n{file_path}\n\nUse these exact column names: Barcode, Product Name, Category, Purchase Price, Sale Price, Stock",
+        )
+
+    def import_excel_products(self) -> None:
+        """Import products from an Excel or CSV sheet and refresh the inventory table."""
+        if pd is None:
+            QMessageBox.critical(
+                self,
+                "Missing pandas",
+                "pandas is not installed. Please install it before using the Excel import feature.",
+            )
+            return
+
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select product import file",
+            "",
+            "Excel/CSV Files (*.xlsx *.xls *.csv)",
+        )
+        if not file_path:
+            return
+
+        file_ext = Path(file_path).suffix.lower()
+        try:
+            if file_ext in {".xlsx", ".xls"}:
+                frame = pd.read_excel(file_path)
+            else:
+                frame = pd.read_csv(file_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Import Failed", f"Could not read the selected file.\n{exc}")
+            return
+
+        required_columns = ["Barcode", "Product Name", "Category", "Purchase Price", "Sale Price", "Stock"]
+        column_lookup = {str(column).strip().lower(): column for column in frame.columns}
+        missing = [column for column in required_columns if column.strip().lower() not in column_lookup]
+        if missing:
+            QMessageBox.critical(
+                self,
+                "Invalid Import File",
+                "The selected file is missing required columns: " + ", ".join(missing),
+            )
+            return
+
+        def value_for(row, label: str):
+            source_key = str(label).strip().lower()
+            actual = column_lookup.get(source_key)
+            if actual is None:
+                return ""
+            return row.get(actual, "")
+
+        imported_count = 0
+        try:
+            with self.connection:
+                for _, row in frame.iterrows():
+                    barcode = str(value_for(row, "Barcode") or "").strip()
+                    if not barcode:
+                        continue
+
+                    name = str(value_for(row, "Product Name") or "").strip() or barcode
+                    category = str(value_for(row, "Category") or "General").strip() or "General"
+                    buy_price = float(pd.to_numeric(value_for(row, "Purchase Price"), errors="coerce") or 0)
+                    retail_price = float(pd.to_numeric(value_for(row, "Sale Price"), errors="coerce") or 0)
+                    stock = float(pd.to_numeric(value_for(row, "Stock"), errors="coerce") or 0)
+
+                    existing = self.connection.execute(
+                        "SELECT id FROM products WHERE barcode = ? LIMIT 1",
+                        (barcode,),
+                    ).fetchone()
+
+                    if existing is not None:
+                        self.connection.execute(
+                            """
+                            UPDATE products
+                            SET name = ?, category = ?, buy_price = ?, retail_price = ?, stock = ?, stock_qty = ?, cost_price = ?, selling_price = ?
+                            WHERE barcode = ?
+                            """,
+                            (
+                                name,
+                                category,
+                                buy_price,
+                                retail_price,
+                                stock,
+                                stock,
+                                buy_price,
+                                retail_price,
+                                barcode,
+                            ),
+                        )
+                    else:
+                        self.connection.execute(
+                            """
+                            INSERT INTO products (
+                                barcode, name, category, buy_price, retail_price, wholesale_price,
+                                stock, stock_qty, cost_price, selling_price, minimum_alert_level, min_stock_alert
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                barcode,
+                                name,
+                                category,
+                                buy_price,
+                                retail_price,
+                                retail_price,
+                                stock,
+                                stock,
+                                buy_price,
+                                retail_price,
+                                0,
+                                5,
+                            ),
+                        )
+                    imported_count += 1
+        except sqlite3.Error as error:
+            QMessageBox.critical(self, "Import Error", f"One or more rows could not be imported.\n{error}")
+            return
+
+        if hasattr(self, "db_manager"):
+            self.db_manager.invalidate_catalog_cache()
+        self.load_categories()
+        self._refresh_product_cache()
+        self.load_inventory()
+        QMessageBox.information(
+            self,
+            "Import Complete",
+            f"{imported_count} products were imported successfully.",
+        )
 
     def add_item(self) -> None:
         if not self._database_available():
@@ -568,10 +722,12 @@ class InventoryWindow(QWidget):
                     "INSERT INTO products(barcode,name,category,location,brand,supplier_name,supplier_phone,buy_price,retail_price,wholesale_price,stock,minimum_alert_level,min_stock_alert) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (values["barcode"], values["name"], values["category"], values["location"], values["brand"], values["supplier_name"], values["supplier_phone"], values["buy"], values["retail"], values["wholesale"], values["stock"], values["minimum"], values["minimum"]) 
                 )
+            if hasattr(self, "db_manager"):
+                self.db_manager.invalidate_catalog_cache()
         except sqlite3.Error as error:
             QMessageBox.critical(self, "Save Error", f"Could not add item.\n{error}")
             return
-        self.clear_product_form(); self.load_categories(); self.load_inventory()
+        self.clear_product_form(); self.load_categories(); self._refresh_product_cache(); self.load_inventory()
 
     def update_selected_item(self) -> None:
         if not self._database_available():
@@ -582,8 +738,10 @@ class InventoryWindow(QWidget):
         if not self._validate_values(values, product_id): return
         try:
             with self.connection: self.connection.execute("UPDATE products SET barcode=?,name=?,category=?,location=?,brand=?,supplier_name=?,supplier_phone=?,buy_price=?,retail_price=?,wholesale_price=?,stock=?,minimum_alert_level=?,min_stock_alert=? WHERE id=?", (values["barcode"] or None, values["name"], values["category"], values["location"], values["brand"], values["supplier_name"], values["supplier_phone"], values["buy"], values["retail"], values["wholesale"], values["stock"], values["minimum"], values["minimum"], product_id))
+            if hasattr(self, "db_manager"):
+                self.db_manager.invalidate_catalog_cache()
         except sqlite3.Error as error: QMessageBox.critical(self, "Update Error", f"Could not update item.\n{error}"); return
-        self.clear_product_form(); self.load_categories(); self.load_inventory()
+        self.clear_product_form(); self.load_categories(); self._refresh_product_cache(); self.load_inventory()
 
     def delete_selected_item(self) -> None:
         if not self._database_available():
@@ -593,8 +751,10 @@ class InventoryWindow(QWidget):
         if QMessageBox.question(self, "Delete Item", "Are you sure you want to permanently delete the selected item?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes: return
         try:
             with self.connection: self.connection.execute("DELETE FROM products WHERE id=?", (product_id,))
+            if hasattr(self, "db_manager"):
+                self.db_manager.invalidate_catalog_cache()
         except sqlite3.Error as error: QMessageBox.critical(self, "Delete Error", f"Could not delete item.\n{error}"); return
-        self.clear_product_form(); self.load_categories(); self.load_inventory()
+        self.clear_product_form(); self.load_categories(); self._refresh_product_cache(); self.load_inventory()
 
     def clear_product_form(self) -> None:
         current_category = self.category_input.currentText().strip() or "General"

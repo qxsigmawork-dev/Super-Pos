@@ -8,6 +8,7 @@ from typing import Optional
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QTabWidget, QWidget
 
+from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
 from views.customer_window import CustomerWindow
 from views.supplier_window import SupplierWindow
@@ -21,6 +22,7 @@ class LedgerDialog(QDialog):
         self.setWindowTitle("Ledger Management")
         self.setMinimumSize(1400, 800)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowState(Qt.WindowState.WindowMaximized)
 
         # Create layout
         layout = QVBoxLayout(self)
@@ -36,7 +38,7 @@ class LedgerDialog(QDialog):
         """)
 
         # Create Customer Ledger tab (embed CustomerWindow UI without wrapping in a separate window)
-        self.customer_ledger = CustomerWindow(database=get_resource_path("super_pos.db"), parent=self)
+        self.customer_ledger = CustomerWindow(database=DB_PATH, parent=self)
         self.tab_widget.addTab(self.customer_ledger, "Customer Ledger")
 
         # Create Supplier Ledger tab (embed SupplierWindow UI)

@@ -81,12 +81,73 @@ def test_print_thermal_receipt_uses_exact_available_printer_match() -> None:
         DummyPrinterInfo("HP LaserJet 1018"),
         DummyPrinterInfo(" A6S "),
     ]), patch("views.thermal_printer._resolve_printer_name", return_value=" a6s "), patch("views.thermal_printer.QPrinter") as mock_printer, patch("views.thermal_printer.QTextDocument") as mock_document:
+        mock_printer.Unit.Point = 2
+        mock_printer.Unit.DevicePixel = 1
         success, message = print_thermal_receipt({"invoice_no": "INV-1", "items": []}, printer_name="")
 
     assert success is True
     assert "Thermal receipt printed successfully" in message
     mock_printer.return_value.setPrinterName.assert_called_once_with("A6S")
     mock_document.return_value.print_.assert_called_once()
+
+
+def test_print_thermal_receipt_reports_missing_windows_printer() -> None:
+    class DummyPrinterInfo:
+        def __init__(self, name: str):
+            self._name = name
+
+        def printerName(self) -> str:
+            return self._name
+
+    with patch("views.thermal_printer.QPrinterInfo.availablePrinters", return_value=[
+        DummyPrinterInfo("HP LaserJet 1018"),
+    ]), patch("views.thermal_printer.QPrinter") as mock_printer, patch("views.thermal_printer.QTextDocument") as mock_document:
+        success, message = print_thermal_receipt({"invoice_no": "INV-1", "items": []}, printer_name="Missing Thermal Printer")
+
+    assert success is False
+    assert "Printer Missing Thermal Printer not found in Windows." in message
+    mock_printer.assert_not_called()
+    mock_document.assert_not_called()
+
+
+def test_print_thermal_receipt_uses_point_based_document_width() -> None:
+    from PySide6.QtCore import QSizeF
+    from PySide6.QtPrintSupport import QPrinter
+
+    class DummyPrinterInfo:
+        def __init__(self, name: str):
+            self._name = name
+
+        def printerName(self) -> str:
+            return self._name
+
+    class DummyRect:
+        def __init__(self, width: float, height: float):
+            self._width = width
+            self._height = height
+
+        def width(self):
+            return self._width
+
+        def size(self):
+            return QSizeF(self._width, self._height)
+
+    def fake_page_rect(unit):
+        if unit == 2:
+            return DummyRect(226.77, 850.39)
+        return DummyRect(340, 850.39)
+
+    with patch("views.thermal_printer.QPrinterInfo.availablePrinters", return_value=[
+        DummyPrinterInfo("A6S"),
+    ]), patch("views.thermal_printer.QPrinter") as mock_printer, patch("views.thermal_printer.QTextDocument") as mock_document:
+        mock_printer.Unit.Point = 2
+        mock_printer.Unit.DevicePixel = 1
+        mock_printer.return_value.pageRect.side_effect = fake_page_rect
+        success, message = print_thermal_receipt({"invoice_no": "INV-1", "items": []}, printer_name="A6S")
+
+    assert success is True
+    assert mock_document.return_value.setTextWidth.call_args[0][0] == 226.77
+    assert mock_document.return_value.setTextWidth.call_args[0][0] != 340
 
 
 def test_generate_thermal_receipt_matches_classical_80mm_spec() -> None:

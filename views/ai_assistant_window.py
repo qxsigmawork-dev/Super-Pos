@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (
     QLineEdit, QPushButton, QLabel, QMessageBox, QFrame, QProgressDialog
 )
 from PySide6.QtGui import QFont, QIcon
+from services.ai_base_service import get_gemini_model_candidates
+from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
 
 try:
@@ -39,12 +41,7 @@ class GeminiWorker(QThread):
             client = genai.Client(api_key=self.api_key)
             prompt = self.conversation_history[-1]['parts'][0]
             last_error = None
-            for model_name in [
-                "gemini-1.5-flash",
-                "gemini-1.5-flash-latest",
-                "gemini-1.5-pro",
-                "gemini-1.5-flash-8b",
-            ]:
+            for model_name in get_gemini_model_candidates():
                 try:
                     response = client.models.generate_content(model=model_name, contents=prompt)
                     self.response_received.emit(getattr(response, "text", str(response)))
@@ -58,7 +55,7 @@ class GeminiWorker(QThread):
 class AIAssistantWindow(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("SuperPOS Business Advisor (Powered by Gemini)")
+        self.setWindowTitle("AI")
         self.setMinimumSize(700, 800)
         self.setStyleSheet(self._get_stylesheet())
 
@@ -189,7 +186,7 @@ class AIAssistantWindow(QDialog):
         self.progress.show()
 
         try:
-            db_path = get_resource_path("super_pos.db")
+            db_path = DB_PATH
             if not os.path.exists(db_path):
                 raise FileNotFoundError(f"Database file not found at: {db_path}")
                 

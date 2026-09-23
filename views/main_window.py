@@ -4,6 +4,7 @@ import shutil
 import json
 import traceback
 import logging
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -11,10 +12,11 @@ from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QColor, QFont, QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
-    QLabel, QMainWindow, QMessageBox, QPushButton, QStackedLayout, QVBoxLayout, QWidget
+    QLabel, QMainWindow, QMessageBox, QPushButton, QStackedLayout, QStackedWidget, QVBoxLayout, QWidget
 )
 
 from utils.db_path_resolver import get_resource_path
+from database.db_manager import DatabaseManager
 from views.sales_window import SalesWindow
 from views.inventory_window import InventoryWindow
 from views.customer_window import CustomerWindow
@@ -29,6 +31,7 @@ from views.database_hub_widget import DatabaseHubWidget
 from views.ai_assistant_widget import AIAssistantWidget
 from views.supplier_window import SupplierWindow
 from views.messaging_window import MessagingWindow
+from views.messaging_widget import MessagingWidget
 from views.cashflow_window import CashflowWindow
 from views.ledger_dialog import LedgerDialog
 from views.dahua_camera_widget import DahuaCameraWidget
@@ -49,10 +52,11 @@ class MainDashboardView(QWidget):
     logout_requested = Signal()
     fullscreen_requested = Signal()
     
-    def __init__(self, user_info: dict):
+    def __init__(self, user_info: dict, db_manager: DatabaseManager | None = None):
         super().__init__()
         self.setObjectName("LaunchDashboard")
         self.user_info = user_info or {"display_name": "Not signed in", "role": "Unknown"}
+        self.db = db_manager or DatabaseManager(sqlite3.connect(str(DB_PATH)))
 
         # --- Window & Font Setup ---
         self.setWindowTitle("Super Stationers & Sports - Main Dashboard")
@@ -61,9 +65,9 @@ class MainDashboardView(QWidget):
         # --- Main Layout & Styling ---
         self.setStyleSheet("""
             QWidget#LaunchDashboard { background:#F8FAFC; }
-            QFrame#TopBar { border-bottom:1px solid #00D2FF; background:#FFFFFF; }
-            QLabel#Brand { border:none; background:transparent; color:#0F172A; font-family:'Oswald'; font-size:26pt; font-weight:bold; letter-spacing:2px; }
-            QLabel#Place { color:#06B6D4; font-family:'Oswald'; font-size:18px; letter-spacing:4px; border:1px solid #00D2FF; border-radius:8px; padding:6px 14px; background:#ECFEFF; }
+            QFrame#topHeaderBanner { background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0f172a, stop:0.25 #1e3a8a, stop:0.5 #2563eb, stop:0.75 #1e3a8a, stop:1 #0f172a); border:1px solid rgba(56, 189, 248, 0.4); border-radius:12px; }
+            QLabel#Brand { border:none; background:transparent; color:#ffffff; font-family:'Oswald'; font-size:28px; font-weight:900; letter-spacing:2.5px; }
+            QLabel#Place { color:#FFFFFF; font-family:'Oswald'; font-size:12px; font-weight:800; letter-spacing:4px; border:1px solid #38bdf8; border-radius:12px; padding:4px 26px; background-color:rgba(56, 189, 248, 0.25); }
             QLabel#LogoMark { border:none; background:transparent; color:transparent; }
             QFrame#ModuleCard { background:#FFFFFF; border:2px solid #00D2FF; border-radius:14px; }
             QFrame#ModuleCard:hover { background:#ECFEFF; border:2px solid #06B6D4; }
@@ -72,42 +76,48 @@ class MainDashboardView(QWidget):
             QPushButton#LaunchTile { background:transparent; border:0; color:transparent; padding:0; }
             QPushButton#LaunchTile:hover { background:#E0EDFF; }
             QPushButton#LaunchTile[isCloseButton="true"] { color:#1E3A8A; }
-            QPushButton#LogoutButton, QPushButton#RefreshButton { background:#2563EB; color:#FFFFFF; border:1px solid #2563EB; border-radius:10px; padding:10px 18px; font-weight:800; }
-            QPushButton#LogoutButton:hover, QPushButton#RefreshButton:hover { background:#1D4ED8; }
+            QWidget#HeaderActions { background:transparent; border:none; }
+            QPushButton#HeaderFullscreen { background-color:rgba(255, 255, 255, 0.18); border:1px solid rgba(255, 255, 255, 0.4); color:white; border-radius:6px; font-weight:bold; padding:6px 14px; }
+            QPushButton#HeaderFullscreen:hover { background-color:rgba(255, 255, 255, 0.28); }
+            QPushButton#HeaderLogout { background-color:#dc2626; border:1px solid #ef4444; color:white; border-radius:6px; font-weight:bold; padding:6px 14px; }
+            QPushButton#HeaderLogout:hover { background-color:#b91c1c; }
             QFrame#FooterBar { background:#FFFFFF; border-top:1px solid #E2E8F0; }
             QLabel#FooterText { color:#475569; font-size:12px; font-weight:700; }
         """)
 
         # --- Top Header ---
         root = QVBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0)
-        top = QFrame(); top.setObjectName("TopBar"); top.setFixedHeight(155)
+        top = QFrame(); top.setObjectName("topHeaderBanner"); top.setFixedHeight(120)
+        header_glow = QGraphicsDropShadowEffect(top)
+        header_glow.setBlurRadius(24)
+        header_glow.setOffset(0, 4)
+        header_glow.setColor(QColor(37, 99, 235, 150))
+        top.setGraphicsEffect(header_glow)
         top_layout = QVBoxLayout(top); top_layout.setSpacing(0)
-        brand = QLabel("SUPER STATIONERS & SPORTS"); brand.setObjectName("Brand"); brand.setAlignment(Qt.AlignCenter)
-        place = QLabel("LALAMUSA"); place.setObjectName("Place"); place.setAlignment(Qt.AlignCenter)
+        self.lbl_header_title = QLabel(); self.lbl_header_title.setObjectName("Brand"); self.lbl_header_title.setAlignment(Qt.AlignCenter)
+        self.lbl_header_badge = QLabel(); self.lbl_header_badge.setObjectName("Place"); self.lbl_header_badge.setAlignment(Qt.AlignCenter)
+        self.update_header_branding()
         header_row = QHBoxLayout(); header_row.setContentsMargins(18, 0, 24, 0); header_row.setSpacing(16); header_row.setAlignment(Qt.AlignVCenter)
-        brand_stack = QVBoxLayout(); brand_stack.setSpacing(0); brand_stack.setContentsMargins(0, 0, 0, 0); brand_stack.setAlignment(Qt.AlignCenter); brand_stack.addWidget(brand, 0, Qt.AlignCenter); brand_stack.addWidget(place, 0, Qt.AlignCenter)
-        header_row.addStretch(1)
+        side_width = 230
+        left_spacer = QWidget(); left_spacer.setFixedWidth(side_width)
+        header_row.addWidget(left_spacer, 0, Qt.AlignVCenter)
+        brand_stack = QVBoxLayout(); brand_stack.setSpacing(0); brand_stack.setContentsMargins(0, 0, 0, 0); brand_stack.setAlignment(Qt.AlignCenter); brand_stack.addWidget(self.lbl_header_title, 0, Qt.AlignCenter); brand_stack.addWidget(self.lbl_header_badge, 0, Qt.AlignCenter)
         header_row.addLayout(brand_stack, 1)
-        header_row.addStretch(1)
-        controls = QVBoxLayout(); controls.setSpacing(7)
-        self.logout_button = QPushButton("LOGOUT")
-        self.logout_button.setObjectName("LogoutButton")
-        self.logout_button.setFixedHeight(42)
-        self.logout_button.clicked.connect(self._handle_logout)
-        self.refresh_button = QPushButton("REFRESH")
-        self.refresh_button.setObjectName("RefreshButton")
-        self.refresh_button.clicked.connect(self.refresh_statistics_board)
-        self.fullscreen_button = QPushButton("Full Screen")
-        self.fullscreen_button.setObjectName("RefreshButton")
-        self.fullscreen_button.setFixedHeight(42)
-        self.fullscreen_button.clicked.connect(lambda: self.fullscreen_requested.emit())
-        controls.addWidget(self.logout_button)
-        controls.addWidget(self.refresh_button)
-        controls.addWidget(self.fullscreen_button)
-        header_row.addLayout(controls)
-        top_layout.addStretch(1)
+        controls = QHBoxLayout(); controls.setSpacing(7); controls.setContentsMargins(0, 0, 0, 0)
+        self.btn_fullscreen = QPushButton("🗗 Exit Full Screen")
+        self.btn_fullscreen.setObjectName("HeaderFullscreen")
+        self.btn_fullscreen.setFixedHeight(42)
+        self.btn_fullscreen.clicked.connect(lambda: self.fullscreen_requested.emit())
+        self.btn_logout = QPushButton("LOGOUT")
+        self.btn_logout.setObjectName("HeaderLogout")
+        self.btn_logout.setFixedHeight(42)
+        self.btn_logout.clicked.connect(self._handle_logout)
+        controls.addWidget(self.btn_fullscreen)
+        controls.addWidget(self.btn_logout)
+        right_controls = QWidget(); right_controls.setObjectName("HeaderActions"); right_controls.setFixedWidth(side_width); right_controls.setLayout(controls)
+        header_row.addWidget(right_controls, 0, Qt.AlignVCenter)
+        top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.addLayout(header_row)
-        top_layout.addStretch(1)
         root.addWidget(top)
         
         body = QHBoxLayout(); body.setContentsMargins(36,30,36,24); body.setSpacing(32)
@@ -185,6 +195,13 @@ class MainDashboardView(QWidget):
         self.stats_timer.timeout.connect(self.refresh_statistics_board)
         self.stats_timer.start()
         self.refresh_statistics_board()
+
+    def update_header_branding(self) -> None:
+        """Refresh the header title and city badge from persisted business settings."""
+        shop_name = self.db.get_setting("shop_name", "SUPER STATIONERS & SPORTS")
+        shop_city = self.db.get_setting("shop_city", "LALAMUSA")
+        self.lbl_header_title.setText(shop_name.upper())
+        self.lbl_header_badge.setText(shop_city.upper())
 
     def _setup_statistics_panel(self):
         """Creates the statistics panel with the requested visual hierarchy."""
@@ -494,7 +511,6 @@ class MainDashboardView(QWidget):
             "CASH FLOW": self.open_cash_flow,
             "USER MANAGEMENT": self.open_user_management,
             "SYSTEM SETTINGS": self.open_settings,
-            "MESSAGING": self.open_messaging,
             "DATABASE": self.open_database_hub,
             "AI ASSISTANT": self.open_ai_assistant,
         }
@@ -554,11 +570,20 @@ class MainDashboardView(QWidget):
     def open_cash_flow(self): return self._launch_fresh("cash_flow", lambda: CashflowWindow(user_name=self.user_info.get("display_name", "Unknown")))
     def open_backup(self): return self._launch_fresh("backup", lambda: BackupWindow(parent=self))
     def open_user_management(self): return self._launch_fresh("user_management", lambda: UserManagementWindow(user_info=self.user_info))
-    def open_settings(self): return self._launch_fresh("settings", SystemSettingsWindow)
+    def open_settings(self):
+        return self._launch_fresh(
+            "settings",
+            lambda: SystemSettingsWindow(
+                db_manager=self.db,
+                branding_callback=self.update_header_branding,
+            ),
+        )
     def open_db_config(self): return self._launch_fresh("db_config", DatabaseHubWidget)
     def open_database_hub(self): return self._launch_fresh("database_hub", DatabaseHubWidget)
     def open_ai_assistant(self): return self._launch_fresh("ai_assistant", AIAssistantWidget)
-    def open_messaging(self): return self._launch_fresh("messaging", lambda: MessagingWindow())
+    def open_messaging(self):
+        db = sqlite3.connect(str(DB_PATH)) if DB_PATH else None
+        return self._launch_fresh("messaging", lambda: MessagingWidget(db=db, parent=self))
 
     def _is_valid_qt_object(self, obj) -> bool:
         """Checks if a Qt object is still valid and has not been deleted.
@@ -665,23 +690,65 @@ class MainWindow(QMainWindow):
         self.resize(1400, 850)
         self.setStyleSheet("QMainWindow { background:#F8FAFC; }")
 
-        dashboard = MainDashboardView(user_info)
-        dashboard.logout_requested.connect(self.logout_requested)
-        dashboard.fullscreen_requested.connect(self.toggle_fullscreen)
-        self.setCentralWidget(dashboard)
+        self.db = sqlite3.connect(str(DB_PATH))
+        self.db_manager = DatabaseManager(self.db)
+        threading.Thread(target=self.db_manager.get_voice_catalog_context, daemon=True).start()
+        self.dashboard_widget = MainDashboardView(user_info, db_manager=self.db_manager)
+        self.dashboard_widget.logout_requested.connect(self.logout_requested)
+        self.dashboard_widget.fullscreen_requested.connect(self.toggle_fullscreen)
+
+        self.stacked_widget = QStackedWidget(self)
+        self.stacked_widget.addWidget(self.dashboard_widget)
+        self.messaging_widget = MessagingWidget(self.db)
+        self.stacked_widget.addWidget(self.messaging_widget)
+        self.setCentralWidget(self.stacked_widget)
+
+        self.btn_messaging = self.dashboard_widget.module_buttons["MESSAGING"]
+        self.btn_messaging.clicked.connect(
+            lambda: self.stacked_widget.setCurrentWidget(self.messaging_widget)
+        )
+        self.messaging_widget.back_requested.connect(
+            lambda: self.stacked_widget.setCurrentWidget(self.dashboard_widget)
+        )
+
+        self._setup_global_shortcuts()
 
         self.fullscreen_shortcut = QShortcut(QKeySequence("F12"), self)
         self.fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
 
-        for button in dashboard.module_buttons.values():
+        for button in self.dashboard_widget.module_buttons.values():
             glow = QGraphicsDropShadowEffect(button); glow.setBlurRadius(22); glow.setOffset(0, 0); glow.setColor(QColor(37, 99, 235, 155))
             button.setGraphicsEffect(glow)
+
+    def _setup_global_shortcuts(self):
+        """Register keyboard shortcuts that jump directly to the core POS workflows."""
+        self._global_shortcuts = {}
+        actions = {
+            "F1": lambda: self.dashboard_widget.open_sales_counter(),
+            "F2": lambda: self.dashboard_widget.open_ledger(),
+            "F3": lambda: self.dashboard_widget.open_stock_manager(),
+            "F4": lambda: self.dashboard_widget.open_returns_history(),
+        }
+        for key_sequence, action in actions.items():
+            shortcut = QShortcut(QKeySequence(key_sequence), self)
+            shortcut.activated.connect(action)
+            self._global_shortcuts[key_sequence] = shortcut
 
     def toggle_fullscreen(self) -> None:
         if self.isFullScreen():
             self.showMaximized()
+            self.dashboard_widget.btn_fullscreen.setText("🗗 Enter Full Screen")
         else:
             self.showFullScreen()
+            self.dashboard_widget.btn_fullscreen.setText("🗗 Exit Full Screen")
+
+    def closeEvent(self, event) -> None:
+        """Release the database connection owned by the persistent messaging page."""
+        try:
+            self.db.close()
+        except sqlite3.Error:
+            pass
+        super().closeEvent(event)
 
 if __name__ == '__main__':
     import sys
