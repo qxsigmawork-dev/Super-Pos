@@ -35,21 +35,8 @@ def resolve_db_path(preferred: str | None = None) -> Path:
     if preferred:
         return Path(preferred).resolve()
 
-    # 1) App runtime DB
-    try:
-        candidate = get_resource_path("super_pos.db")
-    except Exception:
-        candidate = Path("super_pos.db")
-
-    if Path(candidate).exists():
-        return Path(candidate)
-
-    # 2) Fallback: pos_database.db in project root
-    pos_db = Path("pos_database.db")
-    if pos_db.exists():
-        return pos_db.resolve()
-
-    # 3) Last resort: return the first candidate (may be created)
+    # Always resolve to the centralized ProgramData database location.
+    candidate = get_resource_path("super_pos.db")
     return Path(candidate).resolve()
 
 

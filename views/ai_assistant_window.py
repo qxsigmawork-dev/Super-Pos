@@ -11,9 +11,14 @@ from PySide6.QtWidgets import (
     QLineEdit, QPushButton, QLabel, QMessageBox, QFrame, QProgressDialog
 )
 from PySide6.QtGui import QFont, QIcon
+from services.ai_base_service import get_gemini_model_candidates
+from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
 
-import google.generativeai as genai
+try:
+    from google import genai
+except Exception:  # pragma: no cover - optional dependency on first import
+    genai = None
 
 # Configuration file to store the API key
 CONFIG_FILE = "config.json"
@@ -31,19 +36,26 @@ class GeminiWorker(QThread):
 
     def run(self):
         try:
-            genai.configure(api_key=self.api_key)
-            chat = self.model.start_chat(history=self.conversation_history)
-            # The last message in the history is the user's prompt
+            if genai is None:
+                raise RuntimeError("google-genai is not installed in this environment.")
+            client = genai.Client(api_key=self.api_key)
             prompt = self.conversation_history[-1]['parts'][0]
-            response = chat.send_message(prompt, stream=False)
-            self.response_received.emit(response.text)
+            last_error = None
+            for model_name in get_gemini_model_candidates():
+                try:
+                    response = client.models.generate_content(model=model_name, contents=prompt)
+                    self.response_received.emit(getattr(response, "text", str(response)))
+                    return
+                except Exception as exc:
+                    last_error = exc
+            raise RuntimeError(str(last_error) if last_error else "No compatible Gemini model was available.")
         except Exception as e:
             self.error_occurred.emit(f"API Error: {e}")
 
 class AIAssistantWindow(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("SuperPOS Business Advisor (Powered by Gemini)")
+        self.setWindowTitle("AI")
         self.setMinimumSize(700, 800)
         self.setStyleSheet(self._get_stylesheet())
 
@@ -158,8 +170,10 @@ class AIAssistantWindow(QDialog):
             return
 
         try:
-            genai.configure(api_key=self.api_key)
-            self.model = genai.GenerativeModel('gemini-pro')
+            if genai is None:
+                raise RuntimeError("google-genai is not installed in this environment.")
+            client = genai.Client(api_key=self.api_key)
+            self.model = client
             self.send_btn.setEnabled(True)
             self.generate_initial_context()
         except Exception as e:
@@ -172,7 +186,7 @@ class AIAssistantWindow(QDialog):
         self.progress.show()
 
         try:
-            db_path = get_resource_path("super_pos.db")
+            db_path = DB_PATH
             if not os.path.exists(db_path):
                 raise FileNotFoundError(f"Database file not found at: {db_path}")
                 

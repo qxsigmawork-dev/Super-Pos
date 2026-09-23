@@ -8,6 +8,7 @@ from functools import partial
 from pathlib import Path
 
 from utils.db_path_resolver import get_resource_path
+from db_helper import DB_PATH
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
     QLabel, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
@@ -17,13 +18,14 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QFont, QPainter, QColor
 from PySide6.QtCore import Qt, QDate
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
+from db_helper import DB_PATH
 
 class ReportsWindow(QWidget):
     """
     A comprehensive module for financial analytics, profit reporting, and database management,
     updated to use the application's live database schema and a consistent theme.
     """
-    DB_PATH = get_resource_path("super_pos.db")
+    DB_FILE = Path(DB_PATH)
     BACKUP_DIR = Path("backups").resolve()
 
     def __init__(self, parent=None):
@@ -386,7 +388,7 @@ class ReportsWindow(QWidget):
 
     def _load_recent_sales(self):
         try:
-            with sqlite3.connect(self.DB_PATH) as conn:
+            with sqlite3.connect(DB_PATH) as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
                 sales_columns = {row[1] for row in cursor.execute("PRAGMA table_info(sales)").fetchall()}
@@ -541,62 +543,41 @@ class ReportsWindow(QWidget):
 
     def _print_sale_copy(self, sale):
         sale_id = int(sale['id'])
-        items = self._fetch_sale_items(sale_id)
-        invoice_date = str(sale['created_at'] or "")
-        if " " in invoice_date:
-            invoice_date_str, invoice_time_str = invoice_date.split(" ", 1)
-        else:
-            invoice_date_str = invoice_date
-            invoice_time_str = ""
-
-        sale_type = str(sale.get('sale_type') or sale.get('billing_mode') or 'Retail').strip().title()
-        if sale_type.lower() not in {'wholesale', 'retail'}:
-            sale_type = 'Retail'
-
-        subtotal = float(sale.get('subtotal') or sale.get('gross_total') or sale.get('net_total') or 0.0)
-        discount_amount = float(sale.get('discount_amount') or sale.get('cart_discount') or sale.get('discount') or 0.0)
-        tax_amount = float(sale.get('tax_amount') or 0.0)
-        total_amount = float(sale.get('total_amount') or sale.get('grand_total') or sale.get('net_total') or subtotal)
-        paid_amount = float(sale.get('paid_amount') or 0.0)
-        change_amount = float(sale.get('change_amount') or 0.0)
-        credit_amount = float(sale.get('credit_amount') or 0.0)
-
-        sale_data = {
-            'invoice_no': str(sale['invoice_no'] or "N/A"),
-            'customer_name': str(sale['customer_name'] or "Walk-in Customer"),
-            'invoice_date': invoice_date_str,
-            'invoice_time': invoice_time_str,
-            'sale_type': sale_type,
-            'subtotal': subtotal,
-            'discount_percentage': float(sale.get('discount_percentage') or 0.0),
-            'discount_amount': discount_amount,
-            'tax_amount': tax_amount,
-            'total_amount': total_amount,
-            'items': [
-                {
-                    'name': str(item['item_name'] or ""),
-                    'qty': float(item['quantity'] or 0),
-                    'price': float(item['unit_price'] or 0),
-                    'discount': float(item['discount'] or 0),
-                    'discount_percent': float(item.get('discount_percent') or 0.0),
-                    'total': float(item['total'] or 0),
-                    'total_price': float(item.get('total_price') or item['total'] or 0),
-                    'unit_price': float(item['unit_price'] or 0),
-                    'item_category': str(item.get('category') or ''),
-                }
-                for item in items
-            ],
-            'gross_total': subtotal,
-            'cart_discount': discount_amount,
-            'net_total': total_amount,
-            'paid_amount': paid_amount,
-            'balance_due': max(0.0, credit_amount),
-            'credit_amount': credit_amount,
-            'change_amount': change_amount,
-            'shop_info': {},
-            'is_reprint': True,
-        }
         try:
+            from utils.invoice_snapshot import get_invoice_snapshot_for_reprint
+            snapshot = get_invoice_snapshot_for_reprint(sqlite3.connect(self.DB_PATH), sale_id)
+            sale_data = {
+                'invoice_no': str(snapshot.get('invoice_no') or sale['invoice_no']),
+                'customer_name': str(snapshot.get('customer_name') or sale.get('customer_name') or 'Walk-in Customer'),
+                'invoice_date': str(snapshot.get('created_at', sale['created_at'] or '')).split(' ', 1)[0],
+                'invoice_time': str(snapshot.get('created_at', sale['created_at'] or '')).split(' ', 1)[1] if ' ' in str(snapshot.get('created_at', sale['created_at'] or '')) else '',
+                'sale_type': str(snapshot.get('billing_mode') or sale.get('sale_type') or sale.get('billing_mode') or 'Retail').title(),
+                'subtotal': float(snapshot.get('gross_total') or 0.0),
+                'discount_percentage': 0.0,
+                'discount_amount': float(snapshot.get('cart_discount') or 0.0),
+                'tax_amount': 0.0,
+                'total_amount': float(snapshot.get('net_total') or snapshot.get('gross_total') or 0.0),
+                'items': [{
+                    'name': str(item.get('name') or ''),
+                    'qty': float(item.get('quantity') or item.get('qty') or 0),
+                    'price': float(item.get('unit_price') or item.get('price') or 0),
+                    'discount': float(item.get('discount') or 0),
+                    'discount_percent': float(item.get('discount_percent') or 0.0),
+                    'total': float(item.get('total') or 0),
+                    'total_price': float(item.get('total') or 0),
+                    'unit_price': float(item.get('unit_price') or item.get('price') or 0),
+                    'item_category': str(item.get('category') or ''),
+                } for item in snapshot.get('items') or []],
+                'gross_total': float(snapshot.get('gross_total') or 0.0),
+                'cart_discount': float(snapshot.get('cart_discount') or 0.0),
+                'net_total': float(snapshot.get('net_total') or 0.0),
+                'paid_amount': float(snapshot.get('paid_amount') or 0.0),
+                'balance_due': max(0.0, float(snapshot.get('credit_amount') or 0.0)),
+                'credit_amount': float(snapshot.get('credit_amount') or 0.0),
+                'change_amount': 0.0,
+                'shop_info': snapshot.get('shop_info') or {},
+                'is_reprint': True,
+            }
             from views.a5_invoice_printer import print_a5_invoice
             success, message = print_a5_invoice(sale_data)
             if success:

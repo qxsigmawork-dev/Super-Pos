@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QDir
 from PySide6.QtGui import QIcon
+from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
 
 class BackupWindow(QDialog):
@@ -17,7 +18,7 @@ class BackupWindow(QDialog):
         self.setWindowTitle("Database Backup & Recovery Center")
         self.setMinimumSize(600, 400)
 
-        self.db_path = get_resource_path("super_pos.db")
+        self.db_path = DB_PATH
         self.backup_dir = get_resource_path("backups")
         self._ensure_backup_dir_exists()
 
@@ -135,7 +136,7 @@ This will overwrite the current database.""",
 
 if __name__ == '__main__':
     app = QApplication(sys.argv)
-    db_path = get_resource_path("super_pos.db")
+    db_path = DB_PATH
     if not os.path.exists(db_path):
         QMessageBox.critical(
             None,

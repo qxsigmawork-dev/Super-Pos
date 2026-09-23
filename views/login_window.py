@@ -1,156 +1,184 @@
 import hashlib
+import os
 import sqlite3
 from pathlib import Path
+from typing import Callable
+
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QAction, QIcon, QColor, QLinearGradient, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QVBoxLayout, QWidget
+    QApplication,
+    QFrame,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+    QGraphicsDropShadowEffect,
 )
+
 from utils.db_path_resolver import get_resource_path
 
+
 class LoginWindow(QWidget):
-    """
-    Authentication window that verifies credentials against the 'users' table
-    and launches the main application.
-    """
+    """Fast authentication window for SuperPOS."""
+
     login_successful = Signal(dict)
 
-    def __init__(self, database: str | Path | None = None, parent=None):
+    def __init__(self, database: str | Path | None = None, parent=None, on_login_success: Callable[[dict], None] | None = None):
         super().__init__(parent)
-        if database is None or (isinstance(database, str) and database == "super_pos.db"):
+        self.setWindowTitle("Secure Login | Super Stationers and Sports")
+        self.setObjectName("loginRoot")
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._on_login_success = on_login_success
+        if database is None or database == "super_pos.db":
             database = get_resource_path("super_pos.db")
-        self.database_path = Path(database).resolve()
+        self.database_path = database if database == ":memory:" else Path(database).resolve()
+        login_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "login.png")
+        self.bg_pixmap = QPixmap(login_path)
         self._build_ui()
+        self.setWindowState(Qt.WindowState.WindowFullScreen)
+        self._center_login_card()
 
     def _build_ui(self) -> None:
-        """Constructs the user interface for the login window."""
-        self.setWindowTitle("Secure Login | Super Stationers and Sports")
-        self.setFixedSize(470, 430)
-        self.setStyleSheet("""
-            QWidget { background:#F8FAFC; color:#1E293B; font-family:'Segoe UI'; font-size:13px; }
-            QFrame#entryPanel { background:#FFFFFF; border:2px solid #2563EB; border-radius:16px; }
-            QLabel#title { color:#1E3A8A; font-size:26px; font-weight:800; letter-spacing:1px; }
-            QLabel#subtitle { color:#475569; font-size:13px; }
-            QLineEdit { background:#FFFFFF; color:#1E293B; border:1px solid #94A3B8; border-radius:8px; padding:10px; }
-            QLineEdit:focus { border:2px solid #2563EB; }
-            QPushButton#loginButton { background:#2563EB; color:#FFFFFF; border:1px solid #2563EB; border-radius:8px; padding:10px 16px; font-weight:700; }
-            QPushButton#loginButton:hover { background:#1D4ED8; }
+        self.setStyleSheet(f"""
+            QWidget#loginRoot {{ background: transparent; }}
+            QFrame#loginCard {{ background-color: rgba(10, 18, 36, 0.88); border: 2px solid #2563eb; border-radius: 16px; }}
+            QLabel#branding, QLabel#fieldLabel {{ color: #60a5fa; font-size: 13px; }}
+            QLabel#branding {{ font-size: 24px; font-weight: 800; }}
+            QLabel#fieldLabel {{ font-size: 12px; font-weight: 700; }}
+            QLineEdit {{ background: #172033; color: #f8fafc; border: 1px solid #475569; border-radius: 7px; padding: 11px; }}
+            QLineEdit:focus {{ border: 2px solid #2563eb; background: #1e293b; }}
+            QPushButton#loginButton {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1d4ed8, stop:1 #2563eb); color: white; border: 1px solid #3b82f6; border-radius: 7px; padding: 12px; font-weight: 800; }}
+            QPushButton#loginButton:hover {{ background: #2563eb; }}
         """)
-        root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(32, 28, 32, 28)
-        
-        panel = QFrame()
-        panel.setObjectName("entryPanel")
-        
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(32, 28, 32, 28)
-        layout.setSpacing(14)
-        
-        title = QLabel("SECURE ACCESS")
-        title.setObjectName("title")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        
-        subtitle = QLabel("SUPER STATIONERS & SPORTS\\nSign in to continue")
-        subtitle.setObjectName("subtitle")
-        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        
+        self.login_card = QFrame(self)
+        self.login_card.setObjectName("loginCard")
+        self.login_card.setFixedSize(420, 480)
+        shadow = QGraphicsDropShadowEffect(self.login_card)
+        shadow.setBlurRadius(42)
+        shadow.setOffset(0, 0)
+        shadow.setColor(QColor(37, 99, 235, 230))
+        shadow.setBlurRadius(45)
+        self.login_card.setGraphicsEffect(shadow)
+
+        layout = QVBoxLayout(self.login_card)
+        layout.setContentsMargins(34, 32, 34, 32)
+        layout.setSpacing(9)
+        branding = QLabel(self._shop_name())
+        branding.setObjectName("branding")
+        branding.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        username_label = QLabel("USERNAME")
+        username_label.setObjectName("fieldLabel")
         self.username_input = QLineEdit()
-        self.username_input.setPlaceholderText("Username")
-        
+        self.username_input.setPlaceholderText("Enter username")
+        self.username_input.returnPressed.connect(self.handle_login)
+        password_label = QLabel("PASSWORD")
+        password_label.setObjectName("fieldLabel")
         self.password_input = QLineEdit()
-        self.password_input.setPlaceholderText("Password")
+        self.password_input.setPlaceholderText("Enter password")
         self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.password_input.returnPressed.connect(self.handle_login)
-        
-        self.login_button = QPushButton("LOGIN SECURELY")
+        self.password_toggle = QAction(QIcon.fromTheme("view-visible"), "Show password", self)
+        self.password_toggle.setToolTip("Show password")
+        self.password_toggle.setCheckable(True)
+        self.password_toggle.toggled.connect(self._toggle_password)
+        self.password_input.addAction(self.password_toggle, QLineEdit.ActionPosition.TrailingPosition)
+        self.login_button = QPushButton("LOGIN TO TERMINAL")
         self.login_button.setObjectName("loginButton")
         self.login_button.clicked.connect(self.handle_login)
-        
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
-        layout.addSpacing(8)
+        layout.addWidget(branding)
+        layout.addSpacing(18)
+        layout.addWidget(username_label)
         layout.addWidget(self.username_input)
+        layout.addSpacing(8)
+        layout.addWidget(password_label)
         layout.addWidget(self.password_input)
+        layout.addSpacing(18)
         layout.addWidget(self.login_button)
-        
-        root_layout.addWidget(panel)
+        layout.addStretch()
+
+    def _shop_name(self) -> str:
+        """Read the configured shop name without requiring the full database manager."""
+        try:
+            connection = sqlite3.connect(self.database_path)
+            row = connection.execute(
+                "SELECT value FROM app_settings WHERE key = 'shop_name'"
+            ).fetchone()
+            connection.close()
+            return str(row[0]).strip() if row and row[0] else "SUPERPOS"
+        except sqlite3.Error:
+            return "SUPERPOS"
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        if not self.bg_pixmap.isNull():
+            painter.drawPixmap(self.rect(), self.bg_pixmap)
+        else:
+            gradient = QLinearGradient(self.rect().topLeft(), self.rect().bottomRight())
+            gradient.setColorAt(0.0, QColor("#050c1a"))
+            gradient.setColorAt(0.55, QColor("#0b1f4d"))
+            gradient.setColorAt(1.0, QColor("#0f172a"))
+            painter.fillRect(self.rect(), gradient)
+        painter.end()
+
+    def _toggle_password(self, visible: bool) -> None:
+        self.password_input.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
+        self.password_toggle.setToolTip("Hide password" if visible else "Show password")
+
+    def _center_login_card(self) -> None:
+        if not hasattr(self, "login_card"):
+            return
+        self.login_card.move((self.width() - self.login_card.width()) // 2, (self.height() - self.login_card.height()) // 2)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._center_login_card()
 
     def handle_login(self) -> None:
-        """
-        Handles the authentication process by hashing the password and
-        verifying it against the 'users' table in the database.
-        """
         username = self.username_input.text().strip()
         password = self.password_input.text()
-
         if not username or not password:
             QMessageBox.warning(self, "Input Error", "Username and password cannot be empty.")
             return
-
-        conn = None
+        connection = None
         try:
-            conn = sqlite3.connect(self.database_path)
-            cursor = conn.cursor()
-
-            # Query the database using the correct schema
-            cursor.execute(
+            connection = sqlite3.connect(self.database_path)
+            user_row = connection.execute(
                 "SELECT user_id, username, role, full_name, password_hash, account_status FROM users WHERE LOWER(username) = LOWER(?)",
-                (username,)
-            )
-            user_row = cursor.fetchone()
-
+                (username,),
+            ).fetchone()
             if not user_row:
                 QMessageBox.warning(self, "Login Failed", "The specified username does not exist.")
                 return
-
             user_id, db_username, role, full_name, db_hash, account_status = user_row
-
-            if account_status != 'Active':
-                QMessageBox.critical(self, "Account Disabled", f"The account for '{db_username}' is disabled. Please contact an administrator.")
+            if account_status != "Active":
+                QMessageBox.critical(self, "Account Disabled", f"The account for '{db_username}' is disabled.")
                 return
-
-            # Hash the entered password for comparison
             input_hash = hashlib.sha256(password.encode()).hexdigest()
-
-            # Check hashed password, with a fallback to plaintext for legacy/testing
-            if db_hash == input_hash or db_hash == password:
-                # --- Successful Login ---
-                print(f"Authentication successful for user: {db_username} (Role: {role})")
-                
-                user_info = {
-                    'id': user_id,
-                    'username': db_username,
-                    'role': role,
-                    'display_name': full_name
-                }
-                
-                self.login_successful.emit(user_info)
-                self.close() # Close the login window gracefully
-            else:
-                # --- Failed Login ---
+            if db_hash != input_hash and db_hash != password:
                 QMessageBox.warning(self, "Login Failed", "The password you entered is incorrect.")
                 self.password_input.clear()
                 self.password_input.setFocus()
-
-        except sqlite3.Error as e:
-            QMessageBox.critical(self, "Database Error", f"An error occurred while trying to authenticate: {e}")
-            print(f"Database error: {e}")
+                return
+            user_info = {"id": user_id, "username": db_username, "role": role, "display_name": full_name}
+            if self._on_login_success is not None:
+                self._on_login_success(user_info)
+            self.login_successful.emit(user_info)
+            self.close()
+        except sqlite3.Error as error:
+            QMessageBox.critical(self, "Database Error", f"An error occurred while authenticating: {error}")
         finally:
-            if conn:
-                conn.close()
+            if connection is not None:
+                connection.close()
+
 
 if __name__ == "__main__":
     import sys
-    # This is necessary to find the 'views' module when running directly
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    
     app = QApplication(sys.argv)
-    
-    # In a real run, the main.py would ensure the DB path is correct.
-    # For testing, we point to the project root.
-    db_path = get_resource_path("super_pos.db")
-    
-    window = LoginWindow(database=db_path)
-    window.show()
-    
+    window = LoginWindow(database=get_resource_path("super_pos.db"))
+    window.showFullScreen()
     sys.exit(app.exec())

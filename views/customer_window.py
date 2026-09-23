@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 import sqlite3
+import webbrowser
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
+from PySide6.QtCore import QMarginsF, Qt, QUrl, Slot
+
+from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
 
 try:
     # SuperPOS uses PySide6.  Do not create a PyQt6 widget here: passing a
     # PySide6 Qt.WidgetAttribute to a PyQt6 QWidget causes setAttribute's
     # "unexpected type 'WidgetAttribute'" error.
-    from PySide6.QtCore import Qt, QUrl, Slot
-    from PySide6.QtGui import QAction, QDesktopServices, QTextDocument
+    from PySide6.QtGui import QAction, QDesktopServices, QFont, QPageLayout, QPageSize, QTextDocument
+    from PySide6.QtPrintSupport import QPrintDialog, QPrinter
     from PySide6.QtWidgets import (
         QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
         QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -20,8 +25,9 @@ try:
         QVBoxLayout, QWidget,
     )
 except ImportError:
-    from PyQt6.QtCore import Qt, QUrl, Slot
-    from PyQt6.QtGui import QAction, QDesktopServices, QTextDocument
+    from PyQt6.QtCore import QMarginsF, Qt, QUrl, Slot
+    from PyQt6.QtGui import QAction, QDesktopServices, QFont, QPageLayout, QPageSize, QTextDocument
+    from PyQt6.QtPrintSupport import QPrintDialog, QPrinter
     from PyQt6.QtWidgets import (
         QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
         QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -30,6 +36,8 @@ except ImportError:
     )
 
 from utils.pdf_utils import export_html_to_pdf
+from utils.whatsapp_service import send_whatsapp_message
+from database.db_manager import get_shop_metadata
 
 
 class CustomerEditDialog(QDialog):
@@ -65,8 +73,9 @@ class CustomerWindow(QWidget):
     def __init__(self, database: str | Path | sqlite3.Connection = None, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowState(Qt.WindowState.WindowMaximized)
         if database is None:
-            database = get_resource_path("super_pos.db")
+            database = DB_PATH
         self.connection = database if isinstance(database, sqlite3.Connection) else sqlite3.connect(str(database))
         self.connection.row_factory = sqlite3.Row
         self.selected_customer_id: int | None = None
@@ -105,6 +114,7 @@ class CustomerWindow(QWidget):
         if "phone" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN phone TEXT")
         if "address" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN address TEXT")
         if "prefix_code" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN prefix_code TEXT")
+        if "opening_balance" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN opening_balance REAL NOT NULL DEFAULT 0")
         if "balance" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN balance REAL NOT NULL DEFAULT 0")
         if "current_balance" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN current_balance REAL NOT NULL DEFAULT 0")
         ledger_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(customer_ledger)")}
@@ -188,8 +198,12 @@ class CustomerWindow(QWidget):
         self.previous_credit_button = QPushButton("Add Previous Udhar"); self.previous_credit_button.clicked.connect(self.add_previous_credit); self.previous_credit_button.setEnabled(False)
         self.receive_payment_button = QPushButton("Receive Payment"); self.receive_payment_button.clicked.connect(self.receive_payment); self.receive_payment_button.setEnabled(False)
         self.export_pdf_button = QPushButton("Export PDF Statement"); self.export_pdf_button.clicked.connect(self.export_pdf_statement); self.export_pdf_button.setEnabled(False)
+        self.send_reminder_button = QPushButton("Send WhatsApp Reminder"); self.send_reminder_button.clicked.connect(self.send_customer_whatsapp_reminder); self.send_reminder_button.setEnabled(False)
+        self.btn_all_dues = QPushButton("📜 All Customers Dues Statement")
+        self.btn_all_dues.setStyleSheet("background:#166534; border-color:#166534;")
+        self.btn_all_dues.clicked.connect(self._show_all_customers_statement)
         detail_layout.addWidget(self.customer_name_label); detail_layout.addWidget(self.customer_summary_label)
-        ledger_actions.addWidget(self.previous_credit_button); ledger_actions.addWidget(self.receive_payment_button); ledger_actions.addWidget(self.export_pdf_button); detail_layout.addLayout(ledger_actions)
+        ledger_actions.addWidget(self.previous_credit_button); ledger_actions.addWidget(self.receive_payment_button); ledger_actions.addWidget(self.export_pdf_button); ledger_actions.addWidget(self.send_reminder_button); ledger_actions.addWidget(self.btn_all_dues); detail_layout.addLayout(ledger_actions)
         detail_layout.addWidget(QLabel("TRANSACTION HISTORY"))
         self.ledger_table = QTableWidget(0, 6); self.ledger_table.setHorizontalHeaderLabels(("Date", "Invoice #", "Total Bill", "Paid Cash", "Remaining Added to Khata", "Running Balance")); self.ledger_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.ledger_table.setShowGrid(True); self.ledger_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         # Allow actions on the ledger table (right-click) such as deleting a transaction
@@ -197,6 +211,9 @@ class CustomerWindow(QWidget):
         delete_txn_action = QAction("Delete Transaction", self)
         delete_txn_action.triggered.connect(self.delete_selected_ledger_entry)
         self.ledger_table.addAction(delete_txn_action)
+        self.status_label = QLabel("Ready")
+        self.status_label.setStyleSheet("color: #1D4ED8; font-weight: 600;")
+        detail_layout.addWidget(self.status_label)
         detail_layout.addWidget(self.ledger_table, 1); splitter.addWidget(detail); splitter.setSizes([650, 550]); root.addWidget(splitter, 1)
 
     def _create_customer_actions(self):
@@ -207,6 +224,106 @@ class CustomerWindow(QWidget):
         delete_action = QAction("Delete Customer", self)
         delete_action.triggered.connect(self.delete_selected_customer)
         self.customer_table.addAction(delete_action)
+
+    def send_customer_whatsapp_reminder(self) -> None:
+        """Send a single WhatsApp reminder for the selected customer's outstanding balance."""
+        if self.selected_customer_id is None:
+            return
+        customer = self.connection.execute("SELECT name, phone FROM customers WHERE id = ?", (self.selected_customer_id,)).fetchone()
+        if customer is None:
+            return
+        balance = 0.0
+        balance_row = self.connection.execute("SELECT COALESCE(SUM(debit - credit), 0) AS balance FROM customer_ledger WHERE customer_id = ?", (self.selected_customer_id,)).fetchone()
+        if balance_row and balance_row["balance"] is not None:
+            balance = float(balance_row["balance"])
+        if balance <= 0:
+            self.status_label.setText("Selected customer has no outstanding khata balance.")
+            return
+        if not customer["phone"]:
+            QMessageBox.warning(self, "Phone Missing", "This customer does not have a phone number saved for WhatsApp reminders.")
+            return
+        shop_name = str(get_shop_metadata().get("shop_name") or "Business Name")
+        message = (
+            f"Muhtaram {customer['name']}, {shop_name} ki taraf aap ka baqaya {balance:,.0f} PKR hai. "
+            "Baraye meherbani jald clear karein. Shukriya!"
+        )
+        if send_whatsapp_message(customer["phone"], message):
+            self.status_label.setText("WhatsApp reminder launched.")
+        else:
+            QMessageBox.warning(self, "WhatsApp Failed", "Could not launch the WhatsApp reminder for this customer.")
+
+    def _show_all_customers_statement(self) -> None:
+        """Show every customer's pending dues and most recent ledger update."""
+        rows = self.connection.execute(
+            """
+            SELECT c.name, c.phone,
+                   COALESCE(SUM(l.debit - l.credit), 0) AS balance,
+                   MAX(l.transaction_date) AS last_update
+            FROM customers c
+            LEFT JOIN customer_ledger l ON l.customer_id = c.id
+            GROUP BY c.id, c.name, c.phone
+            ORDER BY c.name COLLATE NOCASE
+            """
+        ).fetchall()
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("All Customers Dues Statement")
+        dialog.setMinimumSize(800, 560)
+        layout = QVBoxLayout(dialog)
+        table = QTableWidget(len(rows) + 1, 4, dialog)
+        table.setHorizontalHeaderLabels(("Customer Name", "Phone", "Total Pending Dues", "Last Bill / Update"))
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        grand_total = 0.0
+        for row_index, row in enumerate(rows):
+            balance = float(row["balance"] or 0.0)
+            grand_total += balance
+            values = (row["name"], row["phone"] or "—", f"Rs {balance:,.2f}", (row["last_update"] or "—")[:19])
+            for column, value in enumerate(values):
+                table.setItem(row_index, column, QTableWidgetItem(str(value)))
+        total_row = len(rows)
+        table.setItem(total_row, 0, QTableWidgetItem("GRAND TOTAL"))
+        table.setItem(total_row, 2, QTableWidgetItem(f"Rs {grand_total:,.2f}"))
+        for column in range(4):
+            item = table.item(total_row, column) or QTableWidgetItem("")
+            item.setData(Qt.ItemDataRole.FontRole, QFont("Segoe UI", 10, QFont.Weight.Bold))
+            table.setItem(total_row, column, item)
+        layout.addWidget(table)
+
+        buttons = QHBoxLayout()
+        print_button = QPushButton("🖨️ Print Statement")
+        close_button = QPushButton("Close")
+        print_button.clicked.connect(lambda: self._print_all_customers_statement(rows, grand_total))
+        close_button.clicked.connect(dialog.accept)
+        buttons.addStretch(); buttons.addWidget(print_button); buttons.addWidget(close_button)
+        layout.addLayout(buttons)
+        dialog.exec()
+
+    def _print_all_customers_statement(self, rows: list[sqlite3.Row], grand_total: float) -> None:
+        """Print the consolidated dues report using a zero-margin A5 page."""
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        printer.setPageSize(QPageSize(QPageSize.PageSizeId.A5))
+        printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+        printer.setFullPage(True)
+        print_dialog = QPrintDialog(printer, self)
+        if print_dialog.exec() != QPrintDialog.DialogCode.Accepted:
+            return
+        body_rows = "".join(
+            f"<tr><td>{row['name']}</td><td>{row['phone'] or '—'}</td><td>Rs {float(row['balance'] or 0):,.2f}</td><td>{(row['last_update'] or '—')[:19]}</td></tr>"
+            for row in rows
+        )
+        html = f"""
+        <html><body><h1>All Customers Dues Statement</h1>
+        <p>Generated: {datetime.now():%d-%b-%Y %I:%M %p}</p>
+        <table border='1' cellspacing='0' cellpadding='6' width='100%'>
+        <tr><th>Customer Name</th><th>Phone</th><th>Total Pending Dues</th><th>Last Bill / Update</th></tr>
+        {body_rows}<tr><th colspan='2'>GRAND TOTAL</th><th>Rs {grand_total:,.2f}</th><th></th></tr>
+        </table></body></html>
+        """
+        document = QTextDocument()
+        document.setHtml(html)
+        document.setPageSize(printer.pageRect(QPrinter.Unit.Point).size())
+        document.print_(printer)
 
     def load_customers(self) -> None:
         term = self.search_input.text().strip(); like = f"%{term}%"
@@ -227,6 +344,17 @@ class CustomerWindow(QWidget):
                 if column == 0: item.setData(Qt.ItemDataRole.UserRole, customer["id"])
                 if column == 4: item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 self.customer_table.setItem(row, column, item)
+
+    @staticmethod
+    def _immutable_sale_total(sale_row: sqlite3.Row | dict | None) -> float:
+        if sale_row is None:
+            return 0.0
+        for key in ("total_amount", "net_total", "grand_total", "amount"):
+            if key in sale_row.keys() if hasattr(sale_row, "keys") else key in sale_row:
+                value = sale_row[key]
+                if value is not None:
+                    return float(value)
+        return 0.0
 
     def load_selected_customer(self) -> None:
         selected_indexes = self.customer_table.selectionModel().selectedRows()
@@ -252,6 +380,7 @@ class CustomerWindow(QWidget):
         self.previous_credit_button.setEnabled(True)
         self.receive_payment_button.setEnabled(True)
         self.export_pdf_button.setEnabled(True)
+        self.send_reminder_button.setEnabled(True)
         
         ledger_rows = self.connection.execute("SELECT * FROM customer_ledger WHERE customer_id=? ORDER BY transaction_date,id", (customer_id,)).fetchall()
         self.ledger_table.setRowCount(0); balance = 0.0
@@ -261,11 +390,11 @@ class CustomerWindow(QWidget):
             balance += debit_val - credit_val
             sale_row = None
             if entry["invoice_no"]:
-                sale_row = self.connection.execute("SELECT net_total, paid_amount, credit_amount FROM sales WHERE invoice_no=? LIMIT 1", (entry["invoice_no"],)).fetchone()
+                sale_row = self.connection.execute("SELECT total_amount, net_total, paid_amount, credit_amount FROM sales WHERE invoice_no=? LIMIT 1", (entry["invoice_no"],)).fetchone()
             total_bill = 0.0
             paid_cash = 0.0
             if sale_row is not None:
-                total_bill = float(sale_row["net_total"] or sale_row["credit_amount"] or 0.0)
+                total_bill = self._immutable_sale_total(sale_row)
                 paid_cash = float(sale_row["paid_amount"] or 0.0)
             remaining_added = debit_val if debit_val > 0 else max(0.0, total_bill - paid_cash)
             if entry["invoice_no"] and sale_row is None and credit_val > 0:
@@ -518,9 +647,10 @@ class CustomerWindow(QWidget):
         for entry in ledger_rows:
             debit, credit = float(entry["debit"]), float(entry["credit"]); balance += debit - credit
             rows_html += f"<tr><td>{entry['transaction_date'][:19]}</td><td>{entry['invoice_no'] or 'Cash Payment'}</td><td>Rs {debit:,.2f}</td><td>Rs {credit:,.2f}</td><td>Rs {balance:,.2f}</td></tr>"
+        shop_name = str(get_shop_metadata().get('shop_name') or 'Business Name')
         html = f"""
             <html><body>
-            <h1 style='text-align:center;margin-bottom:4px'>SUPER STATIONERS &amp; SPORTS</h1>
+            <h1 style='text-align:center;margin-bottom:4px'>{shop_name}</h1>
             <p class='muted' style='text-align:center;margin:0 0 10px 0'>Retail &amp; Wholesale Stationers | Lalamusa</p>
             <div class='card'>
                 <table style='font-size:9pt'>

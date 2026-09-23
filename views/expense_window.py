@@ -11,8 +11,10 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QFont, QIcon, QPainter, QColor
 from PySide6.QtCore import Qt, QDate
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
+from db_helper import DB_PATH
 from utils.auto_select_inputs import enable_auto_select, install_numeric_input_auto_select
 from utils.db_path_resolver import get_resource_path
+from database.db_manager import get_shop_metadata
 
 class ExpenseWindow(QWidget):
     """
@@ -22,7 +24,7 @@ class ExpenseWindow(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         install_numeric_input_auto_select()
-        self.db_path = get_resource_path("super_pos.db")
+        self.db_path = DB_PATH
         self.selected_expense_id = None
         self._init_db()
         self._init_ui()
@@ -594,7 +596,7 @@ class ExpenseWindow(QWidget):
             
             # --- Header ---
             painter.setFont(font_h1)
-            painter.drawText(margin, y_pos, "Super Stationers & Sports - Daily Cash Sheet")
+            painter.drawText(margin, y_pos, f"{get_shop_metadata().get('shop_name') or 'Business Name'} - Daily Cash Sheet")
             y_pos += 40
             
             painter.setFont(font_h2)

@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 from datetime import datetime
 
+from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
+from db_helper import DB_PATH
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QGroupBox, QMessageBox, QGridLayout, QFileDialog
@@ -17,14 +19,14 @@ from PySide6.QtGui import QFont, QIcon
 
 class DbConfigWindow(QWidget):
     """
-    Database Configuration & Maintenance module for Super Stationers & Sports.
+    Database Configuration & Maintenance module.
     Provides diagnostics, optimization, and backup/restore functionality.
     """
     db_restored = Signal()
     # Refactored to use the centralized `get_resource_path` function.
     # This ensures that path resolution is consistent and works correctly in
     # both development and PyInstaller-bundled environments.
-    DB_FILE = Path(get_resource_path("super_pos.db"))
+    DB_FILE = Path(DB_PATH)
     CONFIG_FILE = Path(get_resource_path("config.json"))
 
     def __init__(self, parent=None):

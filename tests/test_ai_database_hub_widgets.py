@@ -16,7 +16,8 @@ def test_widget_initialization():
     assert database_hub is not None
     assert ai_assistant is not None
     assert database_hub.tabWidget is not None
-    assert ai_assistant.title_label.text() == 'AI Assistant'
+    assert ai_assistant.title_label.text() == 'AI'
+    assert ai_assistant.tab_widget.count() == 3
 
     database_hub.deleteLater()
     ai_assistant.deleteLater()

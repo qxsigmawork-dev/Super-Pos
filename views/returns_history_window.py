@@ -1,8 +1,12 @@
 
+import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from database.db_manager import DatabaseManager
+from services.calculator import calculate_cart_payload
 
 from utils.db_path_resolver import get_resource_path
 from utils.payment_breakdown import resolve_payment_breakdown
@@ -28,10 +32,11 @@ class ReturnsHistoryWindow(QWidget):
         super().__init__(parent)
         self.user_info = user_info
         if database is None:
-            database = get_resource_path("super_pos.db")
+            database = DB_PATH
         self.connection = database if isinstance(database, sqlite3.Connection) else sqlite3.connect(str(database), timeout=30)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA busy_timeout = 3000")
+        self.db = DatabaseManager(connection=self.connection)
         self._current_invoice_data = {}
 
         self._ensure_schema()
@@ -252,6 +257,63 @@ class ReturnsHistoryWindow(QWidget):
             return item_data.get(key, default)
         return default
 
+    @staticmethod
+    def _sale_total_from_row(sale_row: sqlite3.Row | dict[str, Any] | None) -> float:
+        """Read the immutable sale total from the persisted invoice, never by recalculating from product prices."""
+        if sale_row is None:
+            return 0.0
+        keys = sale_row.keys() if hasattr(sale_row, "keys") else sale_row.keys()
+        for key in ("total_amount", "net_total", "grand_total", "amount"):
+            if key in keys:
+                value = sale_row[key]
+                if value is not None:
+                    return float(value)
+        return 0.0
+
+    def _load_shop_info(self) -> dict[str, str]:
+        """Fetches shop metadata from database settings or config.json with safe fallback defaults.
+        
+        Returns a dictionary containing:
+            - shop_name: Business name
+            - shop_address: Shop location/address
+            - shop_phone: Contact phone number
+            - footer_text: Receipt footer text
+            - thermal_printer_name: Name of thermal printer
+            - a5_printer_name: Name of A5 printer
+        
+        Falls back to defaults if settings are not found, ensuring invoices and receipts
+        never crash due to missing configuration.
+        """
+        settings: dict[str, Any] = {}
+        
+        # Try to load from config.json first
+        try:
+            config_path = Path(get_resource_path("config.json"))
+            if config_path.exists():
+                with open(config_path, "r", encoding="utf-8") as f:
+                    settings = json.load(f) or {}
+        except (OSError, json.JSONDecodeError):
+            settings = {}
+        
+        # Try to get additional settings from database if get_setting is available
+        if hasattr(self.connection, 'get_setting'):
+            settings.setdefault('shop_name', self.connection.get_setting('shop_name', ''))
+            settings.setdefault('address', self.connection.get_setting('address', ''))
+            settings.setdefault('phone_numbers', self.connection.get_setting('phone_numbers', ''))
+            settings.setdefault('receipt_footer', self.connection.get_setting('receipt_footer', ''))
+            settings.setdefault('thermal_printer', self.connection.get_setting('thermal_printer', ''))
+            settings.setdefault('a5_printer', self.connection.get_setting('a5_printer', ''))
+        
+        # Return the standardized dictionary with safe fallback defaults
+        return {
+            "shop_name": str(settings.get("shop_name") or "Business Name").strip() or "Business Name",
+            "shop_address": str(settings.get("address") or "").strip() or "",
+            "shop_phone": str(settings.get("phone_numbers") or "").strip() or "",
+            "footer_text": str(settings.get("receipt_footer") or "").strip() or "",
+            "thermal_printer_name": str(settings.get("thermal_printer") or "").strip() or "",
+            "a5_printer_name": str(settings.get("a5_printer") or "").strip() or "",
+        }
+
     def _update_return_amount(self, row: int, column: int):
         """Calculates return amount when user edits the 'Return Qty' cell."""
         if column != 5:
@@ -315,10 +377,15 @@ class ReturnsHistoryWindow(QWidget):
         try:
             with self.connection:
                 columns = {row[1] for row in self.connection.execute("PRAGMA table_info(sales)").fetchall()}
-                total_col = "grand_total" if "grand_total" in columns else "net_total" if "net_total" in columns else "amount"
                 query = (
-                    "SELECT s.id, s.created_at, COALESCE(c.name, 'Walk-in Customer') AS customer_name, "
-                    f"COALESCE(s.{total_col}, 0) AS grand_total, s.paid_amount, s.credit_amount "
+                    "SELECT "
+                    "s.id, "
+                    "s.created_at, "
+                    "COALESCE(c.name, 'Walk-in Customer') AS customer_name, "
+                    "COALESCE(s.total_amount, 0.0) AS grand_total, "
+                    "COALESCE(s.total_amount, 0.0) AS total_amount, "
+                    "s.paid_amount, "
+                    "s.credit_amount "
                     "FROM sales s LEFT JOIN customers c ON s.customer_id = c.id "
                     "ORDER BY s.id DESC LIMIT 50;"
                 )
@@ -326,6 +393,15 @@ class ReturnsHistoryWindow(QWidget):
             self._populate_recent_sales_tab(rows)
         except sqlite3.Error as e:
             QMessageBox.critical(self, "Database Error", f"Failed to load recent sales: {e}")
+
+    def load_recent_sales(self) -> None:
+        """Refresh the recent-sales table after an invoice mutation."""
+        self._refresh_recent_sales_tab()
+
+    def load_invoices(self) -> None:
+        """Refresh the current invoice search results after an invoice mutation."""
+        if self.invoice_id_input.text().strip() or self.customer_input.text().strip():
+            self.search_invoice()
 
     def _invoice_action_widget(self, sale_id: int) -> QWidget:
         container = QWidget()
@@ -348,7 +424,7 @@ class ReturnsHistoryWindow(QWidget):
             sale_id = int(row['id'])
             created_at = str(row['created_at'] or "N/A")
             customer_name = str(row['customer_name'] or "Walk-in Customer")
-            grand_total = float(row['grand_total'] or 0.0)
+            grand_total = float(row['grand_total'] if 'grand_total' in row.keys() else row['total_amount'] or 0.0)
             paid_amount = float(row['paid_amount'] or 0.0)
 
             if paid_amount >= grand_total and grand_total > 0:
@@ -398,7 +474,8 @@ class ReturnsHistoryWindow(QWidget):
         header.addWidget(QLabel(f"Date & Time: {sale['created_at']}"), 0, 1)
         header.addWidget(QLabel(f"Customer: {sale['customer_name'] or 'Walk-in Customer'}"), 1, 0)
         header.addWidget(QLabel(f"Paid Amount: Rs. {float(sale.get('paid_amount') or 0):,.2f}"), 1, 1)
-        header.addWidget(QLabel(f"Grand Total: Rs. {float(sale.get('grand_total') or sale.get('net_total') or 0):,.2f}"), 2, 0)
+        immutable_total = float(sale.get('total_amount') or sale.get('grand_total') or sale.get('net_total') or 0.0)
+        header.addWidget(QLabel(f"Grand Total: Rs. {immutable_total:,.2f}"), 2, 0)
         header.addWidget(QLabel(f"Credit Amount: Rs. {float(sale.get('credit_amount') or 0):,.2f}"), 2, 1)
         layout.addLayout(header)
 
@@ -428,65 +505,45 @@ class ReturnsHistoryWindow(QWidget):
         dialog.exec()
 
     def _print_recent_sale_copy(self, sale_id: int):
-        sale = self.connection.execute("SELECT * FROM sales WHERE id = ?", (sale_id,)).fetchone()
+        sale = self.db.get_sale_by_id(sale_id)
         if sale is None:
             QMessageBox.warning(self, "Print Error", "Selected sale record was not found.")
             return
-        sale = dict(sale)
-        items = self.connection.execute(
-            "SELECT item_name, quantity, unit_price, discount, discount_percent, total FROM sale_items WHERE sale_id = ?",
-            (sale_id,),
-        ).fetchall()
-
-        invoice_date = str(sale['created_at'] or "")
-        invoice_date_str = invoice_date.split(" ", 1)[0] if " " in invoice_date else invoice_date
-        invoice_time_str = invoice_date.split(" ", 1)[1] if " " in invoice_date else ""
-
-        sale_type = str(sale.get('sale_type') or sale.get('billing_mode') or 'Retail').strip().title()
-        if sale_type.lower() not in {'wholesale', 'retail'}:
-            sale_type = 'Retail'
-
-        subtotal = float(sale.get('subtotal') or sale.get('gross_total') or sale.get('net_total') or 0.0)
-        discount_amount = float(sale.get('discount_amount') or sale.get('cart_discount') or sale.get('discount') or 0.0)
-        tax_amount = float(sale.get('tax_amount') or 0.0)
-        total_amount = float(sale.get('total_amount') or sale.get('grand_total') or sale.get('net_total') or subtotal)
-        paid_amount = float(sale.get('paid_amount') or 0.0)
-        credit_amount = float(sale.get('credit_amount') or 0.0)
-        change_amount = float(sale.get('change_amount') or 0.0)
-
-        sale_data = {
-            'invoice_no': str(sale['invoice_no'] or 'N/A'),
-            'customer_name': str(sale.get('customer_name') or 'Walk-in Customer'),
-            'invoice_date': invoice_date_str,
-            'invoice_time': invoice_time_str,
-            'sale_type': sale_type,
-            'subtotal': subtotal,
-            'discount_percentage': float(sale.get('discount_percentage') or 0.0),
-            'discount_amount': discount_amount,
-            'tax_amount': tax_amount,
-            'total_amount': total_amount,
-            'items': [{
-                'name': item['item_name'],
-                'qty': float(item['quantity'] or 0),
-                'price': float(item['unit_price'] or 0),
-                'discount': float(item['discount'] or 0),
-                'discount_percent': float(self._get_item_value(item, 'discount_percent', 0.0) or 0.0),
-                'total': float(item['total'] or 0),
-                'total_price': float(item.get('total_price') or item['total'] or 0),
-                'unit_price': float(item['unit_price'] or 0),
-            } for item in items],
-            'gross_total': subtotal,
-            'cart_discount': discount_amount,
-            'net_total': total_amount,
-            'paid_amount': paid_amount,
-            'balance_due': max(0.0, credit_amount),
-            'credit_amount': credit_amount,
-            'change_amount': change_amount,
-            'shop_info': {},
-            'is_reprint': True,
-        }
-
         try:
+            items = sale.get("items") or []
+            receipt_data = sale.get("receipt_data") or {}
+            sale_data = {
+                'invoice_no': str(sale.get('invoice_no') or 'N/A'),
+                'customer_name': str(sale.get('customer_name') or 'Walk-in Customer'),
+                'invoice_date': str(sale.get('created_at') or '').split(' ', 1)[0],
+                'invoice_time': str(sale.get('created_at') or '').split(' ', 1)[1] if ' ' in str(sale.get('created_at') or '') else '',
+                'sale_type': str(sale.get('billing_mode') or sale.get('sale_type') or 'Retail').title(),
+                'subtotal': float(sale.get('gross_total') or sale.get('net_total') or 0.0),
+                'discount_percentage': 0.0,
+                'discount_amount': float(sale.get('cart_discount') or sale.get('discount_amount') or 0.0),
+                'tax_amount': 0.0,
+                'total_amount': float(sale.get('net_total') or sale.get('total_amount') or 0.0),
+                'items': [{
+                    'name': str(item.get('item_name') or item.get('name') or ''),
+                    'qty': float(item.get('quantity') or item.get('qty') or 0),
+                    'price': float(item.get('unit_price') or item.get('price') or 0),
+                    'discount': float(item.get('discount') or 0),
+                    'discount_percent': float(item.get('discount_percent') or 0.0),
+                    'total': float(item.get('total') or 0),
+                    'total_price': float(item.get('total') or 0),
+                    'unit_price': float(item.get('unit_price') or item.get('price') or 0),
+                } for item in items],
+                'gross_total': float(sale.get('gross_total') or 0.0),
+                'cart_discount': float(sale.get('cart_discount') or sale.get('discount_amount') or 0.0),
+                'net_total': float(sale.get('net_total') or sale.get('total_amount') or 0.0),
+                'paid_amount': float(sale.get('paid_amount') or 0.0),
+                'balance_due': max(0.0, float(sale.get('credit_amount') or 0.0)),
+                'credit_amount': float(sale.get('credit_amount') or 0.0),
+                'change_amount': 0.0,
+                'shop_info': receipt_data.get('shop_info') or {},
+                'is_reprint': True,
+            }
+
             from views.a5_invoice_printer import print_a5_invoice
             success, msg = print_a5_invoice(sale_data)
             if success:
@@ -529,7 +586,9 @@ class ReturnsHistoryWindow(QWidget):
         customer_name_input = QLineEdit(str(sale.get('customer_name') or 'Walk-in Customer'))
         customer_id_input = QLineEdit(str(sale.get('customer_id') or ''))
         paid_input = QDoubleSpinBox(); paid_input.setRange(0.0, 9999999.99); paid_input.setDecimals(2); paid_input.setValue(float(sale.get('paid_amount') or 0.0))
-        khata_input = QDoubleSpinBox(); khata_input.setRange(0.0, 9999999.99); khata_input.setDecimals(2); khata_input.setValue(float(sale.get('credit_amount') or 0.0))
+        is_khata_invoice = bool(sale.get('is_khata') or sale.get('customer_id'))
+        current_net = float(sale.get('net_total') or sale.get('total_amount') or 0.0)
+        khata_input = QDoubleSpinBox(); khata_input.setRange(0.0, 9999999.99); khata_input.setDecimals(2); khata_input.setValue(current_net if is_khata_invoice else float(sale.get('credit_amount') or 0.0))
         form.addRow("Customer Name", customer_name_input)
         form.addRow("Customer ID", customer_id_input)
         form.addRow("Paid Cash", paid_input)
@@ -554,13 +613,67 @@ class ReturnsHistoryWindow(QWidget):
             }
             self._apply_new_invoice_item_row(item_table, row, item_table.rowCount())
 
+        net_total_label = QLabel("Net Payable: Rs. 0.00")
+        net_total_label.setStyleSheet("font-weight:700; color:#0F172A;")
+
+        order_discount_input = QDoubleSpinBox()
+        order_discount_input.setRange(0.0, 100.0)
+        order_discount_input.setDecimals(2)
+        order_discount_input.setValue(0.0)
+        fixed_discount_input = QDoubleSpinBox()
+        fixed_discount_input.setRange(0.0, 9999999.99)
+        fixed_discount_input.setDecimals(2)
+        fixed_discount_input.setValue(0.0)
+
+        def refresh_invoice_totals() -> None:
+            raw_items = []
+            for row_idx in range(item_table.rowCount()):
+                item_name = item_table.item(row_idx, 0).text().strip() if item_table.item(row_idx, 0) else "Custom Item"
+                qty = float((item_table.item(row_idx, 1).text() if item_table.item(row_idx, 1) else '0').strip() or 0.0)
+                price = float((item_table.item(row_idx, 2).text() if item_table.item(row_idx, 2) else '0').replace(',', '').replace('Rs.', '').strip() or 0.0)
+                discount_pct = float((item_table.item(row_idx, 3).text() if item_table.item(row_idx, 3) else '0').strip() or 0.0)
+                raw_items.append({
+                    "item_name": item_name,
+                    "quantity": qty,
+                    "unit_price": price,
+                    "discount_percent": discount_pct,
+                })
+
+            payload = calculate_cart_payload(raw_items, bill_discount=fixed_discount_input.value())
+            for row_idx, item in enumerate(payload["items"]):
+                total_item = item_table.item(row_idx, 4)
+                if total_item is not None and total_item.text() != f"{item['total']:,.2f}":
+                    item_table.blockSignals(True)
+                    total_item.setText(f"{item['total']:,.2f}")
+                    item_table.blockSignals(False)
+            net_total_label.setText(f"Net Payable: Rs. {payload['net_payable']:,.2f}")
+            if khata_input.value() != payload["net_payable"]:
+                khata_input.setValue(payload["net_payable"])
+            if hasattr(item_table, 'setCurrentCell'):
+                pass
+
+        item_table.itemChanged.connect(lambda _item: refresh_invoice_totals())
+        order_discount_input.valueChanged.connect(lambda _value: refresh_invoice_totals())
+        fixed_discount_input.valueChanged.connect(lambda _value: refresh_invoice_totals())
+        khata_input.valueChanged.connect(lambda _value: refresh_invoice_totals())
+        refresh_invoice_totals()
+
         layout.addWidget(item_table, 1)
+        discount_controls = QHBoxLayout()
+        discount_controls.addWidget(QLabel("Order Discount %"))
+        discount_controls.addWidget(order_discount_input)
+        discount_controls.addSpacing(20)
+        discount_controls.addWidget(QLabel("Fixed Discount"))
+        discount_controls.addWidget(fixed_discount_input)
+        discount_controls.addStretch()
+        discount_controls.addWidget(net_total_label)
+        layout.addLayout(discount_controls)
 
         buttons_row = QHBoxLayout()
         add_custom_button = QPushButton("➕ Add Custom Item")
         add_inventory_button = QPushButton("＋ Add Inventory Item")
         remove_button = QPushButton("🗑 Remove Selected")
-        save_button = QPushButton("Save & Re-Print Edited Invoice")
+        btn_save = QPushButton("Save Invoice / محفوظ کریں")
 
         def add_custom_row() -> None:
             row = {'name': 'Custom Item', 'quantity': 1, 'price': 0.0, 'discount_percent': 0.0, 'product_id': None, 'is_custom': True}
@@ -676,38 +789,113 @@ class ReturnsHistoryWindow(QWidget):
 
         def save_invoice() -> None:
             try:
+                raw_items = []
+                for row_idx in range(item_table.rowCount()):
+                    item_name = item_table.item(row_idx, 0).text().strip() if item_table.item(row_idx, 0) else "Custom Item"
+                    quantity = float((item_table.item(row_idx, 1).text() if item_table.item(row_idx, 1) else "0").strip() or 0.0)
+                    price = float((item_table.item(row_idx, 2).text() if item_table.item(row_idx, 2) else "0").replace(",", "").replace("Rs.", "").strip() or 0.0)
+                    discount_pct = float((item_table.item(row_idx, 3).text() if item_table.item(row_idx, 3) else "0").strip() or 0.0)
+                    product_id_text = item_table.item(row_idx, 5).text().strip() if item_table.item(row_idx, 5) else ""
+                    is_custom = (item_table.item(row_idx, 6).text().strip() if item_table.item(row_idx, 6) else "0") == "1"
+                    if quantity <= 0 or not item_name:
+                        continue
+                    raw_items.append({
+                        "item_name": item_name,
+                        "quantity": quantity,
+                        "unit_price": price,
+                        "discount_percent": discount_pct,
+                        "product_id": None if is_custom or not product_id_text else int(product_id_text),
+                    })
+
+                payload = calculate_cart_payload(raw_items, bill_discount=fixed_discount_input.value())
+                success, net_total = self.db.update_invoice_complete_atomic(
+                    sale_id=sale_id,
+                    invoice_id=sale.get("invoice_no"),
+                    customer_id=sale.get("customer_id"),
+                    items_list=payload["items"],
+                    discount_amount=payload["bill_discount"],
+                )
+                if not success:
+                    QMessageBox.critical(dialog, "Update Failed", "Invoice update could not be committed.")
+                    return
+
+                self.load_recent_sales()
+                self.load_invoices()
+                reply = QMessageBox.question(
+                    dialog,
+                    "Print Receipt?",
+                    "Invoice khate aur database mein update ho gayi hai.\n\nKya aap iska print nikalna chahte hain?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    fresh_data = self.db.get_sale_complete_snapshot(sale_id, sale.get("invoice_no"))
+                    if fresh_data is None:
+                        QMessageBox.critical(dialog, "Print Failed", "Updated invoice could not be loaded for printing.")
+                    else:
+                        fresh_data["shop_info"] = self._load_shop_info()
+                        from views.a5_invoice_printer import print_a5_invoice
+                        success, message = print_a5_invoice(fresh_data)
+                        if not success:
+                            QMessageBox.warning(dialog, "Print Failed", message)
+                dialog.accept()
+                return
+
                 with self.connection:
                     sale_row = self.connection.execute("SELECT * FROM sales WHERE id = ?", (sale_id,)).fetchone()
                     if sale_row is None:
                         raise ValueError("Invoice not found.")
+
                     original_items = self.connection.execute("SELECT * FROM sale_items WHERE sale_id = ?", (sale_id,)).fetchall()
-                    old_credit = float(sale_row['credit_amount'] or 0.0)
-                    old_paid = float(sale_row['paid_amount'] or 0.0)
                     old_customer_id = sale_row['customer_id']
                     old_invoice_no = sale_row['invoice_no']
+                    old_credit = float(sale_row['credit_amount'] or 0.0)
 
                     for old_item in original_items:
                         if old_item['product_id'] is not None:
                             self.connection.execute("UPDATE products SET stock = stock + ? WHERE id = ?", (float(old_item['quantity'] or 0), int(old_item['product_id'])))
-                    if old_customer_id is not None and float(old_credit) > 0:
-                        self.connection.execute("UPDATE customers SET balance = COALESCE(balance, 0) - ?, current_balance = COALESCE(current_balance, 0) - ? WHERE id = ?", (old_credit, old_credit, old_customer_id))
+
+                    if old_customer_id is not None and old_credit > 0:
+                        db_manager = DatabaseManager(connection=self.connection)
+                        db_manager.get_customer_real_balance(old_customer_id)
 
                     self.connection.execute("DELETE FROM sale_items WHERE sale_id = ?", (sale_id,))
 
-                    new_total = 0.0
+                    gross_total = 0.0
+                    line_discount_total = 0.0
                     item_entries = []
                     for row_idx in range(item_table.rowCount()):
                         item_name = item_table.item(row_idx, 0).text().strip() if item_table.item(row_idx, 0) else "Custom Item"
                         quantity = float((item_table.item(row_idx, 1).text() if item_table.item(row_idx, 1) else '0').strip() or 0)
                         price = float((item_table.item(row_idx, 2).text() if item_table.item(row_idx, 2) else '0').replace(',', '').replace('Rs.', '').strip() or 0)
-                        discount = float((item_table.item(row_idx, 3).text() if item_table.item(row_idx, 3) else '0').strip() or 0)
+                        discount_pct = float((item_table.item(row_idx, 3).text() if item_table.item(row_idx, 3) else '0').strip() or 0)
                         product_id = item_table.item(row_idx, 5).text().strip() if item_table.item(row_idx, 5) else ''
                         is_custom = (item_table.item(row_idx, 6).text().strip() if item_table.item(row_idx, 6) else '0') == '1'
-                        if quantity <= 0:
+                        if quantity <= 0 or not item_name:
                             continue
-                        row_total = price * quantity * (1 - (discount / 100.0))
-                        new_total += row_total
-                        item_entries.append((sale_id, None if is_custom or product_id == '' else int(product_id), None, item_name, price, quantity, discount * quantity * price / 100.0, discount, row_total, 0.0))
+
+                        # RATE-DRIVEN MATH: unit_price is already effective, discount_percent is visual-only
+                        row_net = quantity * price  # line total = unit_price * quantity, no discount multiplication
+                        gross_total += row_net
+                        item_entries.append((
+                            sale_id,
+                            None if is_custom or product_id == '' else int(product_id),
+                            None,
+                            item_name,
+                            price,
+                            quantity,
+                            0.0,  # discount is cosmetic: store as 0 in database
+                            discount_pct,
+                            row_net,
+                            0.0,
+                        ))
+
+                    percent_discount = gross_total * (order_discount_input.value() / 100.0)
+                    fixed_discount = float(fixed_discount_input.value())
+                    net_total = max(0.0, gross_total - percent_discount - fixed_discount)
+                    cart_discount = max(0.0, gross_total - net_total)
+                    new_paid = float(paid_input.value())
+                    new_credit = float(khata_input.value())
 
                     for item in item_entries:
                         self.connection.execute(
@@ -715,35 +903,102 @@ class ReturnsHistoryWindow(QWidget):
                             item,
                         )
 
-                    new_paid = float(paid_input.value())
-                    new_credit = float(khata_input.value())
-                    new_gross = max(0.0, new_total)
-                    new_net = max(0.0, new_total)
+                    sales_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(sales)").fetchall()}
+                    if "receipt_data_json" not in sales_columns:
+                        self.connection.execute("ALTER TABLE sales ADD COLUMN receipt_data_json TEXT")
+                    if "total_amount" not in sales_columns:
+                        self.connection.execute("ALTER TABLE sales ADD COLUMN total_amount REAL NOT NULL DEFAULT 0")
+                    if "gross_total" not in sales_columns:
+                        self.connection.execute("ALTER TABLE sales ADD COLUMN gross_total REAL NOT NULL DEFAULT 0")
+                    if "net_total" not in sales_columns:
+                        self.connection.execute("ALTER TABLE sales ADD COLUMN net_total REAL NOT NULL DEFAULT 0")
+
+                    receipt_payload = {
+                        "invoice_no": sale_row['invoice_no'],
+                        "customer_name": customer_name_input.text().strip() or "Walk-in Customer",
+                        "items": [
+                            {
+                                "item_name": item_name,
+                                "quantity": quantity,
+                                "unit_price": price,
+                                "discount_percent": discount_pct,
+                                "total": row_net,
+                            }
+                            for item_name, quantity, price, discount_pct, row_net in [
+                                (
+                                    entry[3],
+                                    float(entry[5] or 0.0),
+                                    float(entry[4] or 0.0),
+                                    float(entry[7] or 0.0),
+                                    float(entry[8] or 0.0),
+                                )
+                                for entry in item_entries
+                            ]
+                        ],
+                        "gross_total": float(gross_total),
+                        "discount_total": float(cart_discount),
+                        "net_total": float(net_total),
+                        "paid_amount": float(new_paid),
+                        "credit_amount": float(new_credit),
+                    }
+
                     self.connection.execute(
-                        "UPDATE sales SET customer_name = ?, paid_amount = ?, credit_amount = ?, gross_total = ?, cart_discount = ?, net_total = ? WHERE id = ?",
-                        (customer_name_input.text().strip() or 'Walk-in Customer', new_paid, new_credit, new_gross, 0.0, new_net, sale_id)
+                        "UPDATE sales SET customer_name = ?, paid_amount = ?, credit_amount = ?, gross_total = ?, cart_discount = ?, net_total = ?, total_amount = ?, receipt_data_json = ? WHERE id = ?",
+                        (
+                            customer_name_input.text().strip() or 'Walk-in Customer',
+                            new_paid,
+                            new_credit,
+                            gross_total,
+                            cart_discount,
+                            net_total,
+                            net_total,
+                            json.dumps(receipt_payload, default=str),
+                            sale_id,
+                        ),
                     )
 
                     for item in item_entries:
                         product_id = item[1]
                         if product_id is not None:
                             self.connection.execute("UPDATE products SET stock = stock - ? WHERE id = ?", (float(item[5] or 0), int(product_id)))
-                    if old_customer_id is not None and float(new_credit) > 0:
-                        self.connection.execute("UPDATE customers SET balance = COALESCE(balance, 0) + ?, current_balance = COALESCE(current_balance, 0) + ? WHERE id = ?", (new_credit, new_credit, old_customer_id))
 
-                    invoice_no = sale_row['invoice_no']
-                    existing_ledger = self.connection.execute("SELECT * FROM customer_ledger WHERE invoice_no = ? AND customer_id = ? ORDER BY id DESC LIMIT 1", (invoice_no, old_customer_id)).fetchone()
                     if old_customer_id is not None:
-                        if existing_ledger is None:
+                        closing_ledger = self.connection.execute(
+                            "SELECT * FROM customer_ledger WHERE invoice_no = ? AND customer_id = ? ORDER BY id DESC LIMIT 1",
+                            (old_invoice_no, old_customer_id),
+                        ).fetchone()
+                        paid_cash = min(new_paid, net_total)
+                        if closing_ledger is None:
                             self.connection.execute(
                                 "INSERT INTO customer_ledger(customer_id, transaction_date, invoice_no, debit, credit, note, description) VALUES(?,?,?,?,?,?,?)",
-                                (old_customer_id, datetime.now().strftime('%Y-%m-%d %H:%M:%S'), invoice_no, 0.0, new_credit, f"Updated invoice {invoice_no}", f"Updated invoice {invoice_no}")
+                                (
+                                    old_customer_id,
+                                    datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                                    old_invoice_no,
+                                    net_total,
+                                    paid_cash,
+                                    f"Updated invoice {old_invoice_no}",
+                                    f"Updated invoice {old_invoice_no}",
+                                ),
                             )
                         else:
                             self.connection.execute(
                                 "UPDATE customer_ledger SET debit = ?, credit = ?, note = ?, description = ?, transaction_date = ? WHERE id = ?",
-                                (0.0, new_credit, f"Updated invoice {invoice_no}", f"Updated invoice {invoice_no}", datetime.now().strftime('%Y-%m-%d %H:%M:%S'), existing_ledger['id'])
+                                (
+                                    net_total,
+                                    paid_cash,
+                                    f"Updated invoice {old_invoice_no}",
+                                    f"Updated invoice {old_invoice_no}",
+                                    datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                                    closing_ledger['id'],
+                                ),
                             )
+
+                        db_manager = DatabaseManager(connection=self.connection)
+                        db_manager.get_customer_real_balance(old_customer_id)
+
+                    from utils.invoice_snapshot import create_invoice_snapshot
+                    create_invoice_snapshot(self.connection, sale_id, shop_info=self._load_shop_info())
 
                 dialog.accept()
                 self._refresh_recent_sales_tab()
@@ -755,9 +1010,9 @@ class ReturnsHistoryWindow(QWidget):
         add_custom_button.clicked.connect(add_custom_row)
         add_inventory_button.clicked.connect(add_inventory_row)
         remove_button.clicked.connect(remove_selected_rows)
-        save_button.clicked.connect(save_invoice)
+        btn_save.clicked.connect(save_invoice)
 
-        buttons_row.addWidget(add_custom_button); buttons_row.addWidget(add_inventory_button); buttons_row.addWidget(remove_button); buttons_row.addStretch(); buttons_row.addWidget(save_button)
+        buttons_row.addWidget(add_custom_button); buttons_row.addWidget(add_inventory_button); buttons_row.addWidget(remove_button); buttons_row.addStretch(); buttons_row.addWidget(btn_save)
         layout.addLayout(buttons_row)
         dialog.exec()
 
@@ -806,7 +1061,7 @@ class ReturnsHistoryWindow(QWidget):
             QMessageBox.warning(self, "Search Error", "Please enter an Invoice ID or a Customer Name to search.")
             return
 
-        query = "SELECT id, customer_id, invoice_no, customer_name, cashier_username, net_total, paid_amount, created_at, is_khata FROM sales WHERE "
+        query = "SELECT id, customer_id, invoice_no, customer_name, cashier_username, COALESCE(total_amount, net_total, grand_total, amount, 0) AS total_amount, paid_amount, created_at, is_khata FROM sales WHERE "
         params = []
         conditions = []
         if invoice_id_crit:
@@ -859,7 +1114,7 @@ class ReturnsHistoryWindow(QWidget):
 
         cur = self.connection.cursor()
         try:
-            row = cur.execute("SELECT COALESCE(SUM(net_total),0) as total, COUNT(*) as cnt FROM sales WHERE customer_id=?", (customer_id,)).fetchone()
+            row = cur.execute("SELECT COALESCE(SUM(COALESCE(total_amount, net_total, grand_total, amount, 0)),0) as total, COUNT(*) as cnt FROM sales WHERE customer_id=?", (customer_id,)).fetchone()
             if row:
                 try:
                     total_purchase = float(row['total'] or 0)
@@ -947,6 +1202,8 @@ class ReturnsHistoryWindow(QWidget):
             invoice.get('paid_amount') or 0.0,
             invoice.get('credit_amount') or None,
         )
+        final_total = float(invoice.get('total_amount') or invoice.get('grand_total') or invoice.get('net_total') or 0.0)
+        payment_summary = resolve_payment_breakdown(final_total, invoice.get('paid_amount') or 0.0, invoice.get('credit_amount') or None)
         self.bill_amount_label.setText(f"Total Bill: Rs. {payment_summary['grand_total']:,.2f}")
         self.cash_received_label.setText(f"Cash Received: Rs. {payment_summary['paid_amount']:,.2f}")
         self.khata_added_label.setText(f"Added to Khata: Rs. {payment_summary['credit_amount']:,.2f}")
@@ -999,34 +1256,7 @@ class ReturnsHistoryWindow(QWidget):
         if not self._current_invoice_data:
             QMessageBox.information(self, "No Invoice", "Please select an invoice to print.")
             return
-        try:
-            sale = self.connection.execute("SELECT * FROM sales WHERE id=?", (self._current_invoice_data['id'],)).fetchone()
-            if sale is None:
-                QMessageBox.warning(self, "Print Error", "Selected invoice not found in database.")
-                return
-            sale = dict(sale)
-            items = self.connection.execute("SELECT item_name, quantity, unit_price FROM sale_items WHERE sale_id=?", (self._current_invoice_data['id'],)).fetchall()
-            sale_data = {
-                'invoice_no': sale['invoice_no'],
-                'customer_name': sale['customer_name'],
-                'invoice_date': sale['created_at'][:10],
-                'invoice_time': sale['created_at'][11:],
-                'items': [
-                    {'name': it['item_name'], 'qty': it['quantity'], 'price': it['unit_price'], 'total': float(it['quantity']) * float(it['unit_price'])}
-                    for it in items
-                ],
-                'gross_total': float(sale.get('gross_total') or sale.get('net_total') or 0),
-                'cart_discount': float(sale.get('discount') or 0),
-                'net_total': float(sale.get('net_total') or 0),
-            }
-            from views.a5_invoice_printer import print_a5_invoice
-            success, msg = print_a5_invoice(sale_data)
-            if success:
-                QMessageBox.information(self, "Print", msg)
-            else:
-                QMessageBox.warning(self, "Print Failed", msg)
-        except sqlite3.Error as e:
-            QMessageBox.critical(self, "Print Error", f"Failed to prepare print data: {e}")
+        self._print_recent_sale_copy(int(self._current_invoice_data["id"]))
 
     def _on_invoice_selection_changed(self):
         selected_rows = self.invoice_results_table.selectionModel().selectedRows()

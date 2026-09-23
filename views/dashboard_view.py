@@ -20,7 +20,9 @@ from views.messaging_window import MessagingWindow
 from views.cashflow_window import CashflowWindow
 from views.supplier_window import SupplierWindow
 from views.backup_window import BackupWindow
+from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
+from database.db_manager import get_shop_metadata
 
 
 class DashboardView(QWidget):
@@ -28,6 +30,7 @@ class DashboardView(QWidget):
         super().__init__()
         self.setObjectName("LaunchDashboard")
         self.user_info = user_info or {"display_name": "Not signed in", "role": "Unknown"}
+        self.branding = get_shop_metadata()
         self.setStyleSheet("""
             QWidget#LaunchDashboard { background:#F8FAFC; }
             QFrame#TopBar { border: none; background:#FFFFFF; }
@@ -41,8 +44,10 @@ class DashboardView(QWidget):
         root = QVBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0)
         top = QFrame(); top.setObjectName("TopBar"); top.setFixedHeight(155)
         top_layout = QVBoxLayout(top); top_layout.setSpacing(0)
-        brand = QLabel("SUPER STATIONERS & SPORTS"); brand.setObjectName("Brand"); brand.setAlignment(Qt.AlignCenter)
-        place = QLabel("LALAMUSA"); place.setObjectName("Place"); place.setAlignment(Qt.AlignCenter)
+        shop_name = str(self.branding.get("shop_name") or "Business Name").upper()
+        city_name = str(self.branding.get("city") or "CITY").upper()
+        brand = QLabel(shop_name); brand.setObjectName("Brand"); brand.setAlignment(Qt.AlignCenter)
+        place = QLabel(city_name); place.setObjectName("Place"); place.setAlignment(Qt.AlignCenter)
         top_layout.addStretch(); top_layout.addWidget(brand); top_layout.addWidget(place); top_layout.addStretch(); root.addWidget(top)
         body = QHBoxLayout(); body.setContentsMargins(36,30,36,24); body.setSpacing(32)
         host = QWidget(); grid = QGridLayout(host); grid.setHorizontalSpacing(22); grid.setVerticalSpacing(21)
@@ -267,7 +272,7 @@ class DashboardView(QWidget):
             
     def _perform_auto_backup(self):
         """Silently creates a timestamped backup of the database before exit."""
-        db_file = get_resource_path("super_pos.db")
+        db_file = DB_PATH
         config_file = Path(__file__).resolve().parent.parent / "config.json"
         
         backup_dir = db_file.parent / "backups" # Default

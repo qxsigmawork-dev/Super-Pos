@@ -1,11 +1,11 @@
 {
-    "shop_name": "Super Stationers & Sports",
-    "branch_name": "LALAMUSA",
-    "phone_numbers": "03216203640",
-    "address": "Urdu bazar",
+    "shop_name": "Murtaza Mobile",
+    "branch_name": "gujrat",
+    "phone_numbers": "03178235007",
+    "address": "Jinnah SuperMarket Rehmaan shaheed road",
     "receipt_header": "",
-    "receipt_footer": "italo digital\n",
-    "thermal_printer": "A6S",
+    "receipt_footer": "Powerd by Italo digital\n",
+    "thermal_printer_name": "A6S",
     "label_printer": "LABEL",
     "thermal_paper_size": "80mm",
     "a5_printer": "HP LaserJet 1018",
@@ -20,5 +20,7 @@
     "low_stock_limit": 5,
     "backup_path": "C:\\Users\\HamidZafar\\SuperPOS_Backups",
     "backup_frequency": "On Session Close",
-    "theme": "Light Theme"
+    "theme": "Light Theme",
+    "gemini_api_key": "AQ.Ab8RN6LoYxqrS8tCpe72ZvTXrfoMolrPI0b_CzOiGrBE3edoxg",
+    "gemini_active_model": "gemini-3.7-flash"
 }

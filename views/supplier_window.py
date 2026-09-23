@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from utils.db_path_resolver import get_resource_path
+from db_helper import DB_PATH
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QGroupBox, QMessageBox, QGridLayout, QTableWidget,
@@ -19,7 +20,7 @@ class SupplierWindow(QWidget):
     """
     Manages supplier/vendor profiles, ledgers (khatas), and transactions.
     """
-    DB_FILE = get_resource_path("super_pos.db")
+    DB_FILE = DB_PATH
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -31,7 +32,7 @@ class SupplierWindow(QWidget):
     def _init_db(self):
         """Ensures the necessary supplier tables exist in the database."""
         try:
-            with sqlite3.connect(self.DB_FILE) as conn:
+            with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS suppliers (

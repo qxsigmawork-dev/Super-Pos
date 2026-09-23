@@ -47,10 +47,10 @@ def _safe_shop_info_a5(invoice_data: dict[str, Any]) -> dict[str, str]:
     if not isinstance(shop_info, dict):
         shop_info = {}
     return {
-        "business_name": str(shop_info.get("business_name") or ""),
+        "shop_name": str(shop_info.get("shop_name") or shop_info.get("brand_name") or shop_info.get("business_name") or "SUPER STATIONERS & SPORTS"),
         "branch_location": str(shop_info.get("branch_location") or ""),
-        "shop_address": str(shop_info.get("shop_address") or ""),
-        "contact": str(shop_info.get("contact") or ""),
+        "shop_address": str(shop_info.get("shop_address") or shop_info.get("address") or "Urdu Bazar, Lalamusa"),
+        "shop_phone": str(shop_info.get("shop_phone") or shop_info.get("phone") or shop_info.get("contact") or "0321-6203640"),
         "email": str(shop_info.get("email") or shop_info.get("business_email") or ""),
         "bank_name": str(shop_info.get("bank_name") or ""),
         "account_title": str(shop_info.get("account_title") or ""),
@@ -101,8 +101,8 @@ def _item_quantity(item: dict[str, Any]) -> float:
 def _receipt_item_price_and_discount(item: dict[str, Any]) -> dict[str, float | int]:
     """Normalize the item price/discount values for receipt presentation.
 
-    Stationery items always use the wholesale price and show a zero discount
-    percentage. Other categories retain the existing retail price/discount logic.
+    The displayed price is always the cart's retail baseline; the percentage and
+    frozen line total are rendered exactly as stored on the invoice.
     """
     category = _item_category_name(item)
     quantity = _item_quantity(item)
@@ -112,28 +112,14 @@ def _receipt_item_price_and_discount(item: dict[str, Any]) -> dict[str, float | 
     except (TypeError, ValueError):
         retail_price = 0.0
 
-    try:
-        wholesale_price = float(item.get("wholesale_price", item.get("wholesale", 0.0)) or 0.0)
-    except (TypeError, ValueError):
-        wholesale_price = 0.0
-
-    if str(category or "").lower() == "stationery":
-        effective_price = wholesale_price if wholesale_price > 0 else retail_price
-        total = quantity * effective_price
-        return {
-            "quantity": quantity,
-            "price": effective_price,
-            "discount_percent": 0.0,
-            "disc_amount": 0.0,
-            "total": total,
-        }
-
     discount_percent = _item_discount_percent(item)
     raw_total = item.get("total")
     try:
-        normalized_total = float(raw_total) if raw_total is not None else (quantity * retail_price * (1 - discount_percent / 100))
+        normalized_total = float(raw_total) if raw_total is not None else round(
+            quantity * retail_price * (1.0 - (discount_percent / 100.0)), 2
+        )
     except (TypeError, ValueError):
-        normalized_total = quantity * retail_price * (1 - discount_percent / 100)
+        normalized_total = round(quantity * retail_price * (1.0 - (discount_percent / 100.0)), 2)
 
     return {
         "quantity": quantity,
@@ -151,10 +137,6 @@ def _item_discount_percent(item: dict[str, Any]) -> float:
     percentage field (``discount_percent`` or ``disc_pct``) and fall back to
     amount-based calculation.
     """
-    category = str(item.get("category") or item.get("item_category") or "").strip().lower()
-    if category == "stationery":
-        return 0.0
-
     for key in ("discount_percent", "disc_pct"):
         raw_value = item.get(key)
         if raw_value is not None:
@@ -231,7 +213,7 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
     # a stationery item is present so it can explicitly show 0%.
     sale_type = str(invoice_data.get("sale_type") or "").strip().lower()
     has_item_discount = sale_type == "wholesale" or any(
-        _item_discount_amount(item) > 0 or _item_category_name(item).strip().lower() == "stationery"
+        _item_discount_percent(item) > 0 or _item_discount_amount(item) > 0
         for item in items
     )
     grid_columns = 6 if has_item_discount else 5
@@ -239,10 +221,10 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
     # Use dynamic shop metadata from sale_data['shop_info'] (populated by
     # SalesWindow._load_shop_info()) with safe empty-string fallbacks.
     _shop = _safe_shop_info_a5(invoice_data)
-    shop_name = _shop["business_name"] or str(invoice_data.get("shop_name") or "")
+    shop_name = _shop["shop_name"] or str(invoice_data.get("shop_name") or "SUPER STATIONERS & SPORTS")
     tagline = _shop["branch_location"] or str(invoice_data.get("tagline") or "")
     shop_address = _shop["shop_address"]
-    shop_contact = _shop["contact"]
+    shop_contact = _shop["shop_phone"]
     shop_email = _shop["email"]
     bank_name = _shop["bank_name"]
     account_title = _shop["account_title"]
@@ -256,14 +238,14 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
     invoice_date = str(invoice_data.get("invoice_date") or datetime.now().strftime("%d-%b-%Y"))
     invoice_time = str(invoice_data.get("invoice_time") or datetime.now().strftime("%I:%M %p"))
 
-    try:
-        gross_total = float(invoice_data.get("gross_total") or 0.0)
-        cart_discount = float(invoice_data.get("cart_discount") or 0.0)
-        net_total = float(invoice_data.get("net_total") or 0.0)
-    except (TypeError, ValueError):
-        gross_total = 0.0
-        cart_discount = 0.0
-        net_total = 0.0
+    line_total_sum = sum(
+        float(item.get("total", item.get("price", 0) * item.get("qty", 1)) or 0.0)
+        for item in items
+    )
+    order_discount_amount = float(invoice_data.get("order_discount_amount", 0.0) or 0.0)
+    gross_total = line_total_sum
+    cart_discount = order_discount_amount
+    net_total = gross_total - order_discount_amount
 
     payment_summary = resolve_payment_breakdown(
         net_total,
@@ -326,9 +308,7 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
         discount_cell = ""
         if has_item_discount:
             discount_percent = float(normalized_item["discount_percent"])
-            if str(item.get("category") or item.get("item_category") or "").strip().lower() == "stationery":
-                discount_display = "0%"
-            elif discount_percent <= 0:
+            if discount_percent <= 0:
                 discount_display = "0%"
             elif discount_percent == int(discount_percent):
                 discount_display = f"{discount_percent:.0f}%"

@@ -20,13 +20,14 @@ from PySide6.QtWidgets import (
 )
 
 from utils.db_path_resolver import get_resource_path
+from db_helper import DB_PATH
 
 
 class DatabaseConfigWidget(QWidget):
     """Database health and optimization tab."""
 
     db_restored = Signal()
-    DB_FILE = Path(get_resource_path("super_pos.db"))
+    DB_FILE = Path(DB_PATH)
     CONFIG_FILE = Path(get_resource_path("config.json"))
 
     def __init__(self, parent=None):
@@ -142,11 +143,11 @@ class DatabaseConfigWidget(QWidget):
             return
 
         try:
-            self.db_path_label.setText(str(db_file))
-            size_mb = db_file.stat().st_size / (1024 * 1024)
+            self.db_path_label.setText(str(DB_PATH))
+            size_mb = Path(DB_PATH).stat().st_size / (1024 * 1024)
             self.db_size_label.setText(f"{size_mb:.2f} MB")
 
-            with sqlite3.connect(str(db_file)) as conn:
+            with sqlite3.connect(DB_PATH) as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
                 tables = cursor.fetchall()
@@ -277,7 +278,7 @@ class DatabaseBackupWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("DatabaseBackupWidget")
-        self.db_path = Path(get_resource_path("super_pos.db"))
+        self.db_path = Path(DB_PATH)
         self.backup_dir = Path(get_resource_path("backups"))
         self._ensure_backup_dir_exists()
         self._init_ui()
