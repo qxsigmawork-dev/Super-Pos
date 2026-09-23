@@ -5,7 +5,11 @@ REM Standalone launcher that enters the virtual environment
 REM and executes main.py.
 REM ========================================================
 
+REM temp changes
+
+REM second change
 setlocal enabledelayedexpansion
+
 
 REM Set working directory to the directory containing this script
 cd /d "%~dp0"
