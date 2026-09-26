@@ -28,36 +28,34 @@ class LoginWindow(QWidget):
 
     def __init__(self, database: str | Path | None = None, parent=None, on_login_success: Callable[[dict], None] | None = None):
         super().__init__(parent)
-        self.setWindowTitle("Secure Login | Super Stationers and Sports")
         self.setObjectName("loginRoot")
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setWindowFlags(Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._on_login_success = on_login_success
         if database is None or database == "super_pos.db":
             database = get_resource_path("super_pos.db")
         self.database_path = database if database == ":memory:" else Path(database).resolve()
-        login_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "login.png")
-        self.bg_pixmap = QPixmap(login_path)
+        self.setWindowTitle(f"Secure Login | {self._shop_name()}")
         self._build_ui()
         self.setWindowState(Qt.WindowState.WindowFullScreen)
         self._center_login_card()
 
     def _build_ui(self) -> None:
-        self.setStyleSheet(f"""
-            QWidget#loginRoot {{ background: transparent; }}
-            QFrame#loginCard {{ background-color: rgba(10, 18, 36, 0.88); border: 2px solid #2563eb; border-radius: 16px; }}
-            QLabel#branding, QLabel#fieldLabel {{ color: #60a5fa; font-size: 13px; }}
-            QLabel#branding {{ font-size: 24px; font-weight: 800; }}
-            QLabel#fieldLabel {{ font-size: 12px; font-weight: 700; }}
-            QLineEdit {{ background: #172033; color: #f8fafc; border: 1px solid #475569; border-radius: 7px; padding: 11px; }}
-            QLineEdit:focus {{ border: 2px solid #2563eb; background: #1e293b; }}
-            QPushButton#loginButton {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1d4ed8, stop:1 #2563eb); color: white; border: 1px solid #3b82f6; border-radius: 7px; padding: 12px; font-weight: 800; }}
-            QPushButton#loginButton:hover {{ background: #2563eb; }}
+        self.setStyleSheet("""
+            QWidget#loginRoot { background: transparent; }
+            QFrame#loginCard { background-color: rgba(10, 18, 36, 0.88); border: 2px solid #2563eb; border-radius: 16px; }
+            QLabel#branding { color: #60a5fa; font-size: 24px; font-weight: 800; border: 2px solid #2563eb; border-radius: 8px; padding: 6px 12px; background: rgba(15, 23, 42, 0.6); }
+            QLabel#fieldLabel { color: #60a5fa; font-size: 12px; font-weight: 700; border: none; background: transparent; }
+            QLineEdit { background: #172033; color: #f8fafc; border: 1px solid #475569; border-radius: 7px; padding: 11px; }
+            QLineEdit:focus { border: 2px solid #2563eb; background: #1e293b; }
+            QLabel#agencyLabel { color: #007BFF; font-size: 26px; font-weight: bold; font-style: italic; letter-spacing: 2px; border: none; background: transparent; }
+            QPushButton#loginButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1d4ed8, stop:1 #2563eb); color: white; border: 1px solid #3b82f6; border-radius: 7px; padding: 12px; font-weight: 800; }
+            QPushButton#loginButton:hover { background: #2563eb; }
         """)
         self.login_card = QFrame(self)
         self.login_card.setObjectName("loginCard")
-        self.login_card.setFixedSize(420, 480)
+        self.login_card.setFixedSize(420, 560)
         shadow = QGraphicsDropShadowEffect(self.login_card)
         shadow.setBlurRadius(42)
         shadow.setOffset(0, 0)
@@ -90,6 +88,14 @@ class LoginWindow(QWidget):
         self.login_button = QPushButton("LOGIN TO TERMINAL")
         self.login_button.setObjectName("loginButton")
         self.login_button.clicked.connect(self.handle_login)
+        agency_label = QLabel("ITALO\nDIGITAL")
+        agency_label.setObjectName("agencyLabel")
+        agency_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        agency_glow = QGraphicsDropShadowEffect(agency_label)
+        agency_glow.setColor(QColor("#007BFF"))
+        agency_glow.setOffset(0, 0)
+        agency_glow.setBlurRadius(18)
+        agency_label.setGraphicsEffect(agency_glow)
         layout.addWidget(branding)
         layout.addSpacing(18)
         layout.addWidget(username_label)
@@ -99,6 +105,8 @@ class LoginWindow(QWidget):
         layout.addWidget(self.password_input)
         layout.addSpacing(18)
         layout.addWidget(self.login_button)
+        layout.addSpacing(16)
+        layout.addWidget(agency_label)
         layout.addStretch()
 
     def _shop_name(self) -> str:
@@ -109,21 +117,10 @@ class LoginWindow(QWidget):
                 "SELECT value FROM app_settings WHERE key = 'shop_name'"
             ).fetchone()
             connection.close()
-            return str(row[0]).strip() if row and row[0] else "SUPERPOS"
+            return str(row[0]).strip() if row and row[0] else "SuperPOS"
         except sqlite3.Error:
-            return "SUPERPOS"
+            return "SuperPOS"
 
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        if not self.bg_pixmap.isNull():
-            painter.drawPixmap(self.rect(), self.bg_pixmap)
-        else:
-            gradient = QLinearGradient(self.rect().topLeft(), self.rect().bottomRight())
-            gradient.setColorAt(0.0, QColor("#050c1a"))
-            gradient.setColorAt(0.55, QColor("#0b1f4d"))
-            gradient.setColorAt(1.0, QColor("#0f172a"))
-            painter.fillRect(self.rect(), gradient)
-        painter.end()
 
     def _toggle_password(self, visible: bool) -> None:
         self.password_input.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)

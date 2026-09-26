@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import sqlite3
 
-try:
-    from google import genai
-except Exception:  # pragma: no cover - dependency may be absent
-    genai = None
+# Generative AI completely bypassed to prevent crashes
+genai = None
+AI_AVAILABLE = False
 
 
 def get_gemini_model_candidates() -> list[str]:

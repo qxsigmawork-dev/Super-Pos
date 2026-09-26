@@ -18,7 +18,7 @@ def _schedule_safe_select_all(widget):
             if _shiboken_is_valid is not None and not _shiboken_is_valid(widget):
                 return
             widget.selectAll()
-        except RuntimeError:
+        except (RuntimeError, KeyboardInterrupt):
             pass
 
     QTimer.singleShot(0, _select_all)
@@ -28,16 +28,20 @@ class NumericInputAutoSelector(QObject):
     """Selects numeric input contents after Qt has completed focus handling."""
 
     def eventFilter(self, watched, event):
-        if event.type() != QEvent.Type.FocusIn:
+        try:
+            if event.type() != QEvent.Type.FocusIn:
+                return False
+            if isinstance(watched, QAbstractSpinBox):
+                _schedule_safe_select_all(watched)
+            elif isinstance(watched, QLineEdit) and (
+                watched.property("autoSelectOnFocus")
+                or isinstance(watched.parentWidget(), QAbstractSpinBox)
+            ):
+                _schedule_safe_select_all(watched)
             return False
-        if isinstance(watched, QAbstractSpinBox):
-            _schedule_safe_select_all(watched)
-        elif isinstance(watched, QLineEdit) and (
-            watched.property("autoSelectOnFocus")
-            or isinstance(watched.parentWidget(), QAbstractSpinBox)
-        ):
-            _schedule_safe_select_all(watched)
-        return False
+        except KeyboardInterrupt:
+            QApplication.quit()
+            return False
 
 
 def install_numeric_input_auto_select(app: QApplication | None = None) -> NumericInputAutoSelector:

@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QIcon
 from utils.db_path_resolver import get_resource_path
 from database.db_manager import get_shop_metadata
+from db_helper import DB_PATH
 
 class PasswordChangeDialog(QDialog):
     """
@@ -85,35 +86,6 @@ class UserManagementWindow(QWidget):
                         view_profit_reports INTEGER DEFAULT 0
                     )
                 """)
-
-                user_count = cursor.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-                if user_count == 0:
-                    default_password = "ITALO12"
-                    default_hash = hashlib.sha256(default_password.encode("utf-8")).hexdigest()
-                    cursor.execute(
-                        """
-                        INSERT INTO users (
-                            full_name,
-                            username,
-                            password_hash,
-                            role,
-                            account_status,
-                            allow_discount_override,
-                            allow_inventory_deletion,
-                            view_profit_reports
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            "Administrator",
-                            "ITALO",
-                            default_hash,
-                            "Admin",
-                            "Active",
-                            1,
-                            1,
-                            1,
-                        ),
-                    )
 
                 conn.commit()
         except sqlite3.Error as e:

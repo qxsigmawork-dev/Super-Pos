@@ -195,13 +195,16 @@ class InventoryWindow(QWidget):
         grid.addWidget(self.search_input, 1, 0); grid.addWidget(self.category_filter, 1, 1); layout.addWidget(panel)
         self.inventory_table = self._product_table(); self.inventory_table.itemSelectionChanged.connect(self.populate_selected_product); layout.addWidget(self.inventory_table, 1)
         actions = QFrame(); actions.setObjectName("panel"); buttons = QHBoxLayout(actions)
-        for text, method, danger in (("Add Item", self.add_item, False), ("Import Excel", self.import_excel_products, False), ("Download Sample Template", self.download_sample_template, False), ("Update Selected", self.update_selected_item, False), ("Delete Selected", self.delete_selected_item, True), ("Clear Form", self.clear_product_form, False)):
+        for text, method, danger in (("Add Item", self.add_item, False), ("Update Item", self.update_selected_item, False), ("Delete Selected", self.delete_selected_item, True)):
             button = QPushButton(text); button.clicked.connect(method)
             if danger: button.setObjectName("dangerButton")
             buttons.addWidget(button)
         self.btn_ai_scan = QPushButton("📷 AI Bill Scanner")
         self.btn_ai_scan.clicked.connect(self._open_ai_bill_scanner)
         buttons.addWidget(self.btn_ai_scan)
+        for text, method in (("Clear Form", self.clear_product_form), ("Import Excel", self.import_excel_products)):
+            button = QPushButton(text); button.clicked.connect(method)
+            buttons.addWidget(button)
         buttons.addStretch(); layout.addWidget(actions)
         form = QFrame(); form.setObjectName("panel"); fields = QGridLayout(form)
         self.product_id_label = QLabel("New Product"); self.product_id_label.setProperty("product_id", None)
@@ -599,110 +602,138 @@ class InventoryWindow(QWidget):
         if not file_path:
             return
 
-        file_ext = Path(file_path).suffix.lower()
         try:
+            file_ext = Path(file_path).suffix.lower()
             if file_ext in {".xlsx", ".xls"}:
                 frame = pd.read_excel(file_path)
             else:
                 frame = pd.read_csv(file_path)
-        except Exception as exc:
-            QMessageBox.critical(self, "Import Failed", f"Could not read the selected file.\n{exc}")
-            return
 
-        required_columns = ["Barcode", "Product Name", "Category", "Purchase Price", "Sale Price", "Stock"]
-        column_lookup = {str(column).strip().lower(): column for column in frame.columns}
-        missing = [column for column in required_columns if column.strip().lower() not in column_lookup]
-        if missing:
-            QMessageBox.critical(
-                self,
-                "Invalid Import File",
-                "The selected file is missing required columns: " + ", ".join(missing),
-            )
-            return
+            header_lookup = {}
+            for column in frame.columns:
+                normalized_header = re.sub(r"\s+", " ", str(column)).strip().lower()
+                header_lookup.setdefault(normalized_header, column)
 
-        def value_for(row, label: str):
-            source_key = str(label).strip().lower()
-            actual = column_lookup.get(source_key)
-            if actual is None:
-                return ""
-            return row.get(actual, "")
+            aliases = {
+                "name": ("product name", "item name", "name", "item", "description", "product"),
+                "retail_price": ("sale price", "price", "retail price", "mrp", "rate"),
+                "stock": ("stock", "qty", "quantity", "closing stock", "balance", "pieces"),
+                "buy_price": ("purchase price", "cost", "buy price"),
+                "barcode": ("barcode", "code", "item code"),
+                "category": ("category", "type", "department"),
+            }
+            column_map = {
+                field: next((header_lookup[alias] for alias in field_aliases if alias in header_lookup), None)
+                for field, field_aliases in aliases.items()
+            }
+            if column_map["name"] is None:
+                QMessageBox.critical(self, "Import Error", "Could not find a Product Name column.")
+                return
 
-        imported_count = 0
-        try:
+            def value_for(row, field: str, default=None):
+                source_column = column_map[field]
+                if source_column is None:
+                    return default
+                value = row.get(source_column, default)
+                return default if pd.isna(value) else value
+
+            def text_value(row, field: str, default: str = "") -> str:
+                value = value_for(row, field, default)
+                if pd.isna(value):
+                    return default
+                if isinstance(value, float) and value.is_integer():
+                    return str(int(value))
+                return str(value).strip()
+
+            def number_value(row, field: str) -> float:
+                value = value_for(row, field, 0)
+                if isinstance(value, str):
+                    value = value.replace(",", "").strip()
+                number = pd.to_numeric(value, errors="coerce")
+                return float(number) if pd.notna(number) else 0.0
+
+            imported_count = 0
+            skipped_count = 0
             with self.connection:
                 for _, row in frame.iterrows():
-                    barcode = str(value_for(row, "Barcode") or "").strip()
-                    if not barcode:
-                        continue
+                    try:
+                        name = text_value(row, "name")
+                        if not name:
+                            raise ValueError("Product name is empty")
 
-                    name = str(value_for(row, "Product Name") or "").strip() or barcode
-                    category = str(value_for(row, "Category") or "General").strip() or "General"
-                    buy_price = float(pd.to_numeric(value_for(row, "Purchase Price"), errors="coerce") or 0)
-                    retail_price = float(pd.to_numeric(value_for(row, "Sale Price"), errors="coerce") or 0)
-                    stock = float(pd.to_numeric(value_for(row, "Stock"), errors="coerce") or 0)
+                        barcode = text_value(row, "barcode") or self._generate_unique_barcode()
+                        category = text_value(row, "category", "General") or "General"
+                        buy_price = number_value(row, "buy_price")
+                        retail_price = number_value(row, "retail_price")
+                        stock = number_value(row, "stock")
 
-                    existing = self.connection.execute(
-                        "SELECT id FROM products WHERE barcode = ? LIMIT 1",
-                        (barcode,),
-                    ).fetchone()
+                        existing = self.connection.execute(
+                            "SELECT id FROM products WHERE barcode = ? LIMIT 1",
+                            (barcode,),
+                        ).fetchone()
 
-                    if existing is not None:
-                        self.connection.execute(
-                            """
-                            UPDATE products
-                            SET name = ?, category = ?, buy_price = ?, retail_price = ?, stock = ?, stock_qty = ?, cost_price = ?, selling_price = ?
-                            WHERE barcode = ?
-                            """,
-                            (
-                                name,
-                                category,
-                                buy_price,
-                                retail_price,
-                                stock,
-                                stock,
-                                buy_price,
-                                retail_price,
-                                barcode,
-                            ),
-                        )
-                    else:
-                        self.connection.execute(
-                            """
-                            INSERT INTO products (
-                                barcode, name, category, buy_price, retail_price, wholesale_price,
-                                stock, stock_qty, cost_price, selling_price, minimum_alert_level, min_stock_alert
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                barcode,
-                                name,
-                                category,
-                                buy_price,
-                                retail_price,
-                                retail_price,
-                                stock,
-                                stock,
-                                buy_price,
-                                retail_price,
-                                0,
-                                5,
-                            ),
-                        )
-                    imported_count += 1
-        except sqlite3.Error as error:
-            QMessageBox.critical(self, "Import Error", f"One or more rows could not be imported.\n{error}")
-            return
+                        if existing is not None:
+                            self.connection.execute(
+                                """
+                                UPDATE products
+                                SET name = ?, category = ?, buy_price = ?, retail_price = ?, stock = ?, stock_qty = ?, cost_price = ?, selling_price = ?
+                                WHERE barcode = ?
+                                """,
+                                (
+                                    name,
+                                    category,
+                                    buy_price,
+                                    retail_price,
+                                    stock,
+                                    stock,
+                                    buy_price,
+                                    retail_price,
+                                    barcode,
+                                ),
+                            )
+                        else:
+                            self.connection.execute(
+                                """
+                                INSERT INTO products (
+                                    barcode, name, category, buy_price, retail_price, wholesale_price,
+                                    stock, stock_qty, cost_price, selling_price, minimum_alert_level, min_stock_alert
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    barcode,
+                                    name,
+                                    category,
+                                    buy_price,
+                                    retail_price,
+                                    retail_price,
+                                    stock,
+                                    stock,
+                                    buy_price,
+                                    retail_price,
+                                    0,
+                                    5,
+                                ),
+                            )
+                        imported_count += 1
+                    except Exception:
+                        skipped_count += 1
 
-        if hasattr(self, "db_manager"):
-            self.db_manager.invalidate_catalog_cache()
-        self.load_categories()
-        self._refresh_product_cache()
-        self.load_inventory()
-        QMessageBox.information(
-            self,
-            "Import Complete",
-            f"{imported_count} products were imported successfully.",
-        )
+            if hasattr(self, "db_manager"):
+                self.db_manager.invalidate_catalog_cache()
+            self.load_categories()
+            self._refresh_product_cache()
+            self.load_inventory()
+            QMessageBox.information(
+                self,
+                "Import Complete",
+                f"{imported_count} products were imported successfully. {skipped_count} rows were skipped.",
+            )
+        except Exception as e:
+            QMessageBox.critical(
+                self,
+                "Import Error",
+                f"Failed to import Excel file.\nError: {str(e)}\n\nPlease ensure you are using the correct column names.",
+            )
 
     def add_item(self) -> None:
         if not self._database_available():

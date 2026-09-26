@@ -6,13 +6,13 @@ def test_build_invoice_whatsapp_message_includes_summary_details():
         customer_name="Ali Khan",
         invoice_no="SS-000001",
         date_time="2026-08-17 10:30:00",
-        shop_name="Super Stationers & Sports",
+        shop_name="Mock Shop Name",
         total_bill=1250.0,
         paid_amount=1000.0,
         new_khata_balance=250.0,
     )
 
-    assert "Super Stationers & Sports" in message
+    assert "Mock Shop Name" in message
     assert "SS-000001" in message
     assert "2026-08-17 10:30:00" in message
     assert "Rs. 1,250.00" in message

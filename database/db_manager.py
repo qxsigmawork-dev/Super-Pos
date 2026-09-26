@@ -15,12 +15,78 @@ from services.calculator import calculate_cart_payload
 
 
 def get_shop_metadata() -> dict[str, str]:
-    """Compatibility shim for older callers expecting shop branding metadata."""
+    """Read current shop branding fields from the System Settings config."""
+    settings: dict[str, Any] = {}
+    config_path = Path(__file__).resolve().parent.parent / "config.json"
+    try:
+        with config_path.open("r", encoding="utf-8") as config_file:
+            loaded = json.load(config_file)
+            if isinstance(loaded, dict):
+                settings = loaded
+    except (OSError, json.JSONDecodeError):
+        pass
+
+    shop_name = str(settings.get("shop_name") or "Business Name").strip()
+    address = str(settings.get("address") or "").strip()
+    phone = str(settings.get("phone_numbers") or "").strip()
+    branch = str(settings.get("branch_name") or "").strip()
     return {
-        "shop_name": "Murtaza Mobile",
-        "business_name": "Murtaza Mobile",
-        "brand_name": "Murtaza Mobile",
+        "shop_name": shop_name,
+        "business_name": shop_name,
+        "brand_name": shop_name,
+        "branch_location": branch,
+        "shop_address": address,
+        "address": address,
+        "shop_phone": phone,
+        "phone": phone,
+        "contact": phone,
     }
+
+
+def auto_patch_database(target: Any = None) -> None:
+    """Standalone auto-patch function for engine, connection, or db_path to ensure is_khata and contact_person exist."""
+    # If target is SQLAlchemy Engine or Connection with .begin() / .connect()
+    if hasattr(target, "begin"):
+        try:
+            with target.begin() as conn:
+                try:
+                    conn.execute("ALTER TABLE customers ADD COLUMN is_khata BOOLEAN DEFAULT 0;")
+                except Exception:
+                    pass
+                try:
+                    conn.execute("ALTER TABLE suppliers ADD COLUMN contact_person VARCHAR(255);")
+                except Exception:
+                    pass
+            return
+        except Exception:
+            pass
+
+    # If target is sqlite3.Connection or DatabaseManager or path or None
+    from db_helper import DB_PATH
+    db_path = target if (isinstance(target, (str, Path)) and target) else DB_PATH
+    try:
+        if isinstance(target, sqlite3.Connection):
+            conn = target
+            should_close = False
+        else:
+            conn = sqlite3.connect(db_path)
+            should_close = True
+
+        try:
+            conn.execute("ALTER TABLE customers ADD COLUMN is_khata BOOLEAN DEFAULT 0;")
+        except Exception:
+            pass
+
+        try:
+            conn.execute("ALTER TABLE suppliers ADD COLUMN contact_person VARCHAR(255);")
+        except Exception:
+            pass
+
+        conn.commit()
+        if should_close:
+            conn.close()
+    except Exception as e:
+        print(f"[DB AUTO-PATCH] Warning during auto_patch_database: {e}")
 
 
 class DatabaseManager:
@@ -237,6 +303,30 @@ class DatabaseManager:
         conn.row_factory = sqlite3.Row
         return conn
 
+    def auto_patch_database(self) -> None:
+        """Permanently patch existing database schemas with any newly required columns without deleting data."""
+        if self.connection is None:
+            return
+        
+        # 1. Patch customers table
+        try:
+            cust_cols = {row[1] for row in self.connection.execute("PRAGMA table_info(customers)").fetchall()}
+            if cust_cols and "is_khata" not in cust_cols:
+                self.connection.execute("ALTER TABLE customers ADD COLUMN is_khata BOOLEAN DEFAULT 0;")
+        except Exception:
+            pass
+
+        # 2. Patch suppliers table
+        try:
+            supp_cols = {row[1] for row in self.connection.execute("PRAGMA table_info(suppliers)").fetchall()}
+            if supp_cols and "contact_person" not in supp_cols:
+                self.connection.execute("ALTER TABLE suppliers ADD COLUMN contact_person VARCHAR(255);")
+        except Exception:
+            pass
+
+        # 3. Customer balance columns
+        self.ensure_customer_balance_columns()
+
     def ensure_customer_balance_columns(self) -> None:
         """Create or migrate any customer balance columns used across the app."""
         if self.connection is None:
@@ -250,6 +340,177 @@ class DatabaseManager:
             self.connection.execute("ALTER TABLE customers ADD COLUMN current_balance REAL NOT NULL DEFAULT 0")
         if not self.connection.in_transaction:
             self.connection.commit()
+
+    def initialize_database(self) -> None:
+        """Create all standard application tables and schema if they don't exist yet on a fresh machine."""
+        if self.connection is None:
+            return
+        with self.connection:
+            self.connection.executescript("""
+                CREATE TABLE IF NOT EXISTS products (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    barcode TEXT UNIQUE,
+                    name TEXT NOT NULL,
+                    category TEXT,
+                    location TEXT,
+                    brand TEXT,
+                    supplier_name TEXT,
+                    supplier_phone TEXT,
+                    buy_price REAL NOT NULL DEFAULT 0,
+                    retail_price REAL NOT NULL DEFAULT 0,
+                    wholesale_price REAL NOT NULL DEFAULT 0,
+                    stock REAL NOT NULL DEFAULT 0,
+                    minimum_alert_level REAL NOT NULL DEFAULT 0,
+                    min_stock_alert REAL NOT NULL DEFAULT 0,
+                    stock_quantity REAL NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1
+                );
+
+                CREATE TABLE IF NOT EXISTS customers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    phone TEXT,
+                    address TEXT,
+                    prefix_code TEXT UNIQUE,
+                    opening_balance REAL NOT NULL DEFAULT 0,
+                    current_balance REAL NOT NULL DEFAULT 0,
+                    balance REAL NOT NULL DEFAULT 0,
+                    is_khata INTEGER NOT NULL DEFAULT 1
+                );
+
+                CREATE TABLE IF NOT EXISTS customer_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id INTEGER NOT NULL,
+                    transaction_date TEXT NOT NULL,
+                    invoice_no TEXT,
+                    debit REAL NOT NULL DEFAULT 0,
+                    credit REAL NOT NULL DEFAULT 0,
+                    note TEXT,
+                    description TEXT,
+                    FOREIGN KEY (customer_id) REFERENCES customers(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS sales (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    invoice_no TEXT NOT NULL UNIQUE,
+                    customer_id INTEGER,
+                    customer_name TEXT,
+                    cashier_username TEXT,
+                    is_khata INTEGER NOT NULL DEFAULT 0,
+                    billing_mode TEXT NOT NULL DEFAULT 'Retail',
+                    gross_total REAL NOT NULL DEFAULT 0,
+                    cart_discount REAL NOT NULL DEFAULT 0,
+                    net_total REAL NOT NULL DEFAULT 0,
+                    total_amount REAL NOT NULL DEFAULT 0,
+                    paid_amount REAL NOT NULL DEFAULT 0,
+                    credit_amount REAL NOT NULL DEFAULT 0,
+                    printed_format TEXT NOT NULL DEFAULT 'A5',
+                    receipt_data_json TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS sale_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sale_id INTEGER NOT NULL,
+                    product_id INTEGER,
+                    barcode TEXT,
+                    item_name TEXT NOT NULL,
+                    unit_price REAL NOT NULL DEFAULT 0,
+                    quantity REAL NOT NULL DEFAULT 1,
+                    discount REAL NOT NULL DEFAULT 0,
+                    discount_percent REAL NOT NULL DEFAULT 0,
+                    total REAL NOT NULL DEFAULT 0,
+                    cost_price REAL NOT NULL DEFAULT 0,
+                    FOREIGN KEY (sale_id) REFERENCES sales(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS invoice_counters (
+                    counter_key TEXT PRIMARY KEY,
+                    last_number INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS held_sales (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_name TEXT,
+                    total_items INTEGER NOT NULL DEFAULT 0,
+                    total_amount REAL NOT NULL DEFAULT 0,
+                    cart_data TEXT NOT NULL,
+                    held_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS suppliers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    phone TEXT,
+                    company_name TEXT,
+                    address TEXT,
+                    balance REAL NOT NULL DEFAULT 0,
+                    created_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS supplier_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    supplier_id INTEGER NOT NULL,
+                    date TEXT NOT NULL,
+                    description TEXT,
+                    debit REAL NOT NULL DEFAULT 0,
+                    credit REAL NOT NULL DEFAULT 0,
+                    FOREIGN KEY (supplier_id) REFERENCES suppliers(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS expenses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    description TEXT,
+                    payment_method TEXT DEFAULT 'Cash',
+                    created_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    full_name TEXT NOT NULL,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('Admin', 'Cashier', 'Salesman')),
+                    phone_number TEXT,
+                    account_status TEXT NOT NULL DEFAULT 'Active' CHECK(account_status IN ('Active', 'Disabled')),
+                    allow_discount_override INTEGER DEFAULT 0,
+                    allow_inventory_deletion INTEGER DEFAULT 0,
+                    view_profit_reports INTEGER DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS returns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    return_invoice_no TEXT NOT NULL UNIQUE,
+                    original_invoice_no TEXT,
+                    customer_id INTEGER,
+                    customer_name TEXT,
+                    total_refund REAL NOT NULL DEFAULT 0,
+                    return_type TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    cashier_username TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS return_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    return_id INTEGER NOT NULL,
+                    product_id INTEGER,
+                    barcode TEXT,
+                    item_name TEXT NOT NULL,
+                    quantity REAL NOT NULL,
+                    unit_price REAL NOT NULL,
+                    refund_amount REAL NOT NULL,
+                    FOREIGN KEY (return_id) REFERENCES returns(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+            """)
+        self.auto_patch_database()
 
     def get_setting(self, key: str, default: str = "") -> str:
         """Read an application setting from the shared SQLite settings store."""

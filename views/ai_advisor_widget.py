@@ -20,9 +20,18 @@ from PySide6.QtWidgets import (
 from services.ai_base_service import get_gemini_model_candidates
 
 try:
-    from google import genai
-except Exception:  # pragma: no cover - optional dependency on first import
+    import google.generativeai as genai
+    AI_AVAILABLE = True
+except ImportError:
+    try:
+        from google import genai
+        AI_AVAILABLE = True
+    except (ImportError, Exception):
+        genai = None
+        AI_AVAILABLE = False
+except Exception:
     genai = None
+    AI_AVAILABLE = False
 
 
 CONFIG_FILE = Path(__file__).resolve().parent.parent / "config.json"

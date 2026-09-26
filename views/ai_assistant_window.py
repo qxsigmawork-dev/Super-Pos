@@ -16,9 +16,18 @@ from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
 
 try:
-    from google import genai
-except Exception:  # pragma: no cover - optional dependency on first import
+    import google.generativeai as genai
+    AI_AVAILABLE = True
+except ImportError:
+    try:
+        from google import genai
+        AI_AVAILABLE = True
+    except (ImportError, Exception):
+        genai = None
+        AI_AVAILABLE = False
+except Exception:
     genai = None
+    AI_AVAILABLE = False
 
 # Configuration file to store the API key
 CONFIG_FILE = "config.json"
@@ -36,19 +45,27 @@ class GeminiWorker(QThread):
 
     def run(self):
         try:
-            if genai is None:
-                raise RuntimeError("google-genai is not installed in this environment.")
-            client = genai.Client(api_key=self.api_key)
+            if not AI_AVAILABLE or genai is None:
+                raise RuntimeError("Google Generative AI is not installed in this environment.")
             prompt = self.conversation_history[-1]['parts'][0]
-            last_error = None
-            for model_name in get_gemini_model_candidates():
-                try:
-                    response = client.models.generate_content(model=model_name, contents=prompt)
-                    self.response_received.emit(getattr(response, "text", str(response)))
-                    return
-                except Exception as exc:
-                    last_error = exc
-            raise RuntimeError(str(last_error) if last_error else "No compatible Gemini model was available.")
+            # Check if google.genai Client style or google.generativeai style
+            if hasattr(genai, "Client"):
+                client = genai.Client(api_key=self.api_key)
+                last_error = None
+                for model_name in get_gemini_model_candidates():
+                    try:
+                        response = client.models.generate_content(model=model_name, contents=prompt)
+                        self.response_received.emit(getattr(response, "text", str(response)))
+                        return
+                    except Exception as exc:
+                        last_error = exc
+                raise RuntimeError(str(last_error) if last_error else "No compatible Gemini model was available.")
+            else:
+                genai.configure(api_key=self.api_key)
+                model_name = self.model or "gemini-1.5-flash"
+                chat_model = genai.GenerativeModel(model_name)
+                response = chat_model.generate_content(prompt)
+                self.response_received.emit(getattr(response, "text", str(response)))
         except Exception as e:
             self.error_occurred.emit(f"API Error: {e}")
 
@@ -170,10 +187,14 @@ class AIAssistantWindow(QDialog):
             return
 
         try:
-            if genai is None:
-                raise RuntimeError("google-genai is not installed in this environment.")
-            client = genai.Client(api_key=self.api_key)
-            self.model = client
+            if not AI_AVAILABLE or genai is None:
+                raise RuntimeError("Google Generative AI is not installed in this environment.")
+            if hasattr(genai, "Client"):
+                client = genai.Client(api_key=self.api_key)
+                self.model = client
+            else:
+                genai.configure(api_key=self.api_key)
+                self.model = "gemini-1.5-flash"
             self.send_btn.setEnabled(True)
             self.generate_initial_context()
         except Exception as e:

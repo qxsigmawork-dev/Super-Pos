@@ -41,6 +41,48 @@ def test_non_stationery_items_keep_retail_discount_logic() -> None:
     assert normalized["total"] == 240.0
 
 
+def test_thermal_receipt_totals_use_invoice_fields_and_paid_amount() -> None:
+    receipt_html = generate_thermal_receipt_html({
+        "gross_total": 4233.0,
+        "net_total": 4133.0,
+        "gross": 9999.0,
+        "net": 9999.0,
+        "discount": 100.0,
+        "paid_amount": 200.0,
+        "credit_amount": 3933.0,
+        "previous_khata": 40618.68,
+        "total_khata_due": 44551.68,
+        "items": [],
+    })
+
+    assert "GROSS TOTAL</td>\n            <td style=\"text-align:right;\">Rs. 4,233.00" in receipt_html
+    assert "PAID AMOUNT</td>\n            <td style=\"text-align:right;\">Rs. 200.00" in receipt_html
+    assert "TODAY'S REMAINING</td>\n            <td style=\"text-align:right;\">Rs. 4,033.00" in receipt_html
+    assert "TODAY CREDIT" not in receipt_html
+    assert "PREV KHATA</td>\n            <td style=\"text-align:right;\">Rs. 40,618.68" in receipt_html
+    assert "TOTAL KHATA DUE</td>\n            <td style=\"text-align:right;\">Rs. 44,651.68" in receipt_html
+    ordered_rows = [
+        receipt_html.index("GROSS TOTAL"),
+        receipt_html.index("PAID AMOUNT"),
+        receipt_html.index("TODAY'S REMAINING"),
+        receipt_html.index("PREV KHATA"),
+        receipt_html.index("TOTAL KHATA DUE"),
+    ]
+    assert ordered_rows == sorted(ordered_rows)
+
+
+def test_thermal_receipt_gross_uses_raw_item_rates_for_legacy_payload() -> None:
+    receipt_html = generate_thermal_receipt_html({
+        "gross": 4133.0,
+        "net": 4133.0,
+        "paid_amount": 200.0,
+        "items": [{"qty": 1, "price": 4233.0, "total": 4133.0}],
+    })
+
+    assert "GROSS TOTAL</td>\n            <td style=\"text-align:right;\">Rs. 4,233.00" in receipt_html
+    assert "TODAY'S REMAINING</td>\n            <td style=\"text-align:right;\">Rs. 4,033.00" in receipt_html
+
+
 def test_resolve_printer_name_uses_configured_thermal_printer() -> None:
     configured = _resolve_printer_name("thermal")
     assert configured == "A6S"
@@ -156,7 +198,7 @@ def test_generate_thermal_receipt_matches_classical_80mm_spec() -> None:
         "customer": "Walk-in",
         "date": "01-AUG-2026 09:00 AM",
         "shop_info": {
-            "business_name": "SUPER STATIONERS & SPORTS",
+            "business_name": "Test Business",
             "branch_location": "LALAMUSA BRANCH",
             "shop_address": "MAIN BAZAR",
             "contact": "0300-1234567",

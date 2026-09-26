@@ -1,6 +1,8 @@
+import atexit
 import sys
 import os
 import shutil
+import subprocess
 import threading
 import traceback
 from datetime import datetime
@@ -21,13 +23,81 @@ except Exception:
 
 from views.login_window import LoginWindow
 from views.main_window import MainWindow
-# ActivationWindow was removed during rollback; bypass activation gating so app starts.
+from views.activation_window import ActivationWindow, is_activated
+from views.setup_admin_window import SetupAdminWindow, has_registered_users
 from utils.auto_select_inputs import install_numeric_input_auto_select
 from utils.db_path_resolver import get_resource_path
 from utils.theme_manager import ThemeManager
 from PySide6.QtGui import QIcon
 from database.db_manager import DatabaseManager
 from db_helper import DB_PATH
+
+bridge_process = None
+
+
+def _whatsapp_bridge_directory() -> str:
+    """Find whatsapp_bridge beside the app executable or source entry point."""
+    if getattr(sys, "frozen", False):
+        roots = [os.path.dirname(os.path.abspath(sys.executable))]
+        bundled_root = getattr(sys, "_MEIPASS", None)
+        if bundled_root:
+            roots.append(bundled_root)
+    else:
+        roots = [os.path.dirname(os.path.abspath(__file__))]
+
+    for root in roots:
+        candidate = os.path.join(root, "whatsapp_bridge")
+        if os.path.isfile(os.path.join(candidate, "server.js")):
+            return candidate
+    return os.path.join(roots[0], "whatsapp_bridge")
+
+
+def start_whatsapp_bridge() -> None:
+    """Start the local Baileys bridge without opening a console window."""
+    global bridge_process
+    if bridge_process is not None and bridge_process.poll() is None:
+        return
+
+    bridge_directory = _whatsapp_bridge_directory()
+    server_file = os.path.join(bridge_directory, "server.js")
+    if not os.path.isfile(server_file):
+        print(f"WhatsApp bridge not started: server.js not found at {server_file}")
+        return
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        bridge_process = subprocess.Popen(
+            ["node", "server.js"],
+            cwd=bridge_directory,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creation_flags,
+        )
+    except OSError as error:
+        bridge_process = None
+        print(f"WhatsApp bridge could not be started: {error}")
+
+
+def stop_whatsapp_bridge() -> None:
+    """Stop the bridge process owned by this POS instance."""
+    global bridge_process
+    process = bridge_process
+    bridge_process = None
+    if process is None or process.poll() is not None:
+        return
+
+    try:
+        process.terminate()
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    except OSError as error:
+        print(f"WhatsApp bridge shutdown failed: {error}")
+
+
+atexit.register(stop_whatsapp_bridge)
 
 
 def run_api() -> None:
@@ -109,16 +179,77 @@ def check_environment():
         safe_db.touch()
         print(f"[DB INIT] Created fresh database at {safe_db}")
 
+    try:
+        db_mgr = DatabaseManager(db_path=db_path)
+        db_mgr.initialize_database()
+        db_mgr.auto_patch_database()
+        db_mgr.connection.close()
+        print(f"[DB INIT] Database schema verified, initialized, and auto-patched at {safe_db}")
+    except Exception as e:
+        print(f"[DB INIT] Warning initializing database schema: {e}")
+
 class AppController(QObject):
     def __init__(self, app):
         super().__init__()
         self.app = app
+        self.activation_window = None
+        self.setup_admin_window = None
         self.login_window = None
         self.main_window = None
         self.app.setQuitOnLastWindowClosed(False)
 
     def run(self):
+        if is_activated():
+            self._route_post_activation()
+        else:
+            self.show_activation_window()
+
+    def _route_post_activation(self):
+        """If users table is empty, launch SetupAdminWindow; otherwise LoginWindow."""
+        if not has_registered_users(DB_PATH):
+            self.show_setup_admin_window()
+        else:
+            self.show_login_window()
+
+    def show_activation_window(self):
+        self.activation_window = ActivationWindow()
+        self.activation_window.activation_successful.connect(self.on_activation_success)
+        self.activation_window.setAttribute(Qt.WA_DeleteOnClose)
+        self.activation_window.destroyed.connect(self.on_activation_window_closed)
+        self.activation_window.show()
+
+    def on_activation_success(self):
+        if self.activation_window:
+            try:
+                self.activation_window.destroyed.disconnect(self.on_activation_window_closed)
+            except Exception:
+                pass
+            self.activation_window = None
+        self._route_post_activation()
+
+    def on_activation_window_closed(self):
+        if self.setup_admin_window is None and self.login_window is None and self.main_window is None:
+            self.app.quit()
+
+    def show_setup_admin_window(self):
+        self.setup_admin_window = SetupAdminWindow(database=DB_PATH)
+        self.setup_admin_window.setup_successful.connect(self.on_setup_admin_success)
+        self.setup_admin_window.setAttribute(Qt.WA_DeleteOnClose)
+        self.setup_admin_window.destroyed.connect(self.on_setup_admin_window_closed)
+        self.setup_admin_window.show()
+
+    def on_setup_admin_success(self, user_info):
+        if self.setup_admin_window:
+            try:
+                self.setup_admin_window.destroyed.disconnect(self.on_setup_admin_window_closed)
+            except Exception:
+                pass
+            self.setup_admin_window = None
         self.show_login_window()
+
+    def on_setup_admin_window_closed(self):
+        if self.login_window is None and self.main_window is None:
+            self.app.quit()
 
     def show_login_window(self):
         if self.main_window:
@@ -157,6 +288,7 @@ def main():
     sys.excepthook = global_exception_hook
     
     check_environment()
+    start_whatsapp_bridge()
     
     try:
         # Explicitly set AppUserModelID so Windows taskbar groups and shows the
@@ -167,6 +299,7 @@ def main():
         pass
 
     app = QApplication(sys.argv)
+    app.aboutToQuit.connect(stop_whatsapp_bridge)
     app.setWindowIcon(QIcon(get_icon_path("assets/logo.ico")))
     if app.windowIcon().isNull():
         app.setWindowIcon(QIcon(get_icon_path("assets/app_logo.ico")))

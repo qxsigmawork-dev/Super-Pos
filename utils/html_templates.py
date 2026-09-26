@@ -3,6 +3,7 @@ HTML templates for generating receipts and invoices.
 """
 import html
 from datetime import datetime
+from database.db_manager import get_shop_metadata
 
 ASSETS_PATH = "assets/logo.png" # Assuming a fixed path relative to execution
 
@@ -10,9 +11,10 @@ def _resolve_shop_header(invoice_data: dict) -> tuple[str, str, str]:
     shop_info = invoice_data.get("shop_info") or {}
     if not isinstance(shop_info, dict):
         shop_info = {}
-    shop_name = shop_info.get("shop_name") or shop_info.get("brand_name") or shop_info.get("business_name") or "Business Name"
-    shop_address = shop_info.get("shop_address") or shop_info.get("address") or "Urdu Bazar, Lalamusa"
-    shop_phone = shop_info.get("shop_phone") or shop_info.get("phone") or shop_info.get("contact") or "0321-6203640"
+    metadata = get_shop_metadata()
+    shop_name = shop_info.get("shop_name") or shop_info.get("brand_name") or shop_info.get("business_name") or metadata.get("shop_name") or "Business Name"
+    shop_address = shop_info.get("shop_address") or shop_info.get("address") or metadata.get("shop_address") or ""
+    shop_phone = shop_info.get("shop_phone") or shop_info.get("phone") or shop_info.get("contact") or metadata.get("shop_phone") or ""
     return str(shop_name), str(shop_address), str(shop_phone)
 
 def get_thermal_receipt_html(invoice_data: dict) -> str:

@@ -1,8 +1,8 @@
 {
-    "shop_name": "Murtaza Mobile",
-    "branch_name": "gujrat",
-    "phone_numbers": "03178235007",
-    "address": "Jinnah SuperMarket Rehmaan shaheed road",
+    "shop_name": "Shop name ",
+    "branch_name": "lalamusa",
+    "phone_numbers": "----",
+    "address": "-----0",
     "receipt_header": "",
     "receipt_footer": "Powerd by Italo digital\n",
     "thermal_printer_name": "A6S",
@@ -20,7 +20,7 @@
     "low_stock_limit": 5,
     "backup_path": "C:\\Users\\HamidZafar\\SuperPOS_Backups",
     "backup_frequency": "On Session Close",
-    "theme": "Light Theme",
+    "theme": "Dark Theme",
     "gemini_api_key": "AQ.Ab8RN6LoYxqrS8tCpe72ZvTXrfoMolrPI0b_CzOiGrBE3edoxg",
     "gemini_active_model": "gemini-3.7-flash"
 }

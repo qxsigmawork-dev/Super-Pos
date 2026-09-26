@@ -50,7 +50,7 @@ try:
                 p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
                 p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-                hw.draw_sticker_label(p, QRectF(0, 0, canvas_w, canvas_h), img, f'Product {length}', 199.99, show_price=True, code_word='X-1', brand_text='SUPER STATIONERS & SPORTS')
+                hw.draw_sticker_label(p, QRectF(0, 0, canvas_w, canvas_h), img, f'Product {length}', 199.99, show_price=True, code_word='X-1', brand_text='TEST SHOP NAME')
             finally:
                 p.end()
             fname2 = f'tests/debug_sticker_{length}.png'
@@ -70,7 +70,7 @@ try:
     w.properties['product_name'] = 'Test Product'
     w.properties['barcode_data'] = '123456789012'
     w.properties['price'] = 250.0
-    w.properties['brand_text'] = 'SUPER STATIONERS & SPORTS'
+    w.properties['brand_text'] = 'TEST SHOP NAME'
     w.properties['barcode_width'] = 180
     w.properties['barcode_height'] = 25
     w.redraw_sticker()

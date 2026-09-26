@@ -14,6 +14,7 @@ from typing import Any, Optional
 from utils.db_path_resolver import get_resource_path
 from utils.payment_breakdown import resolve_payment_breakdown
 from services.print_service import print_thermal_receipt as _print_html_to_windows_spooler
+from database.db_manager import get_shop_metadata
 
 from PySide6.QtPrintSupport import QPrinterInfo
 
@@ -28,11 +29,12 @@ def _safe_shop_info(sale_data: dict[str, Any]) -> dict[str, str]:
     shop_info = sale_data.get("shop_info") or {}
     if not isinstance(shop_info, dict):
         shop_info = {}
+    metadata = get_shop_metadata()
     return {
-        "shop_name": str(shop_info.get("shop_name") or shop_info.get("brand_name") or shop_info.get("business_name") or "SUPER STATIONERS & SPORTS"),
-        "branch_location": str(shop_info.get("branch_location") or ""),
-        "shop_address": str(shop_info.get("shop_address") or shop_info.get("address") or "Urdu Bazar, Lalamusa"),
-        "shop_phone": str(shop_info.get("shop_phone") or shop_info.get("phone") or shop_info.get("contact") or "0321-6203640"),
+        "shop_name": str(shop_info.get("shop_name") or shop_info.get("brand_name") or shop_info.get("business_name") or metadata.get("shop_name") or "Business Name"),
+        "branch_location": str(shop_info.get("branch_location") or metadata.get("branch_location") or ""),
+        "shop_address": str(shop_info.get("shop_address") or shop_info.get("address") or metadata.get("shop_address") or ""),
+        "shop_phone": str(shop_info.get("shop_phone") or shop_info.get("phone") or shop_info.get("contact") or metadata.get("shop_phone") or ""),
         "receipt_header_notes": str(shop_info.get("receipt_header_notes") or ""),
         "receipt_footer_notes": str(shop_info.get("receipt_footer_notes") or ""),
     }
@@ -96,10 +98,14 @@ def _resolve_printer_name(printer_type: str, fallback: str = "") -> str:
     except (OSError, TypeError, ValueError):
         settings = {}
 
-    merged = {**defaults, **settings}
     legacy_key = f"{printer_type}_printer_name"
     key = f"{printer_type}_printer"
-    configured = str(merged.get(key) or merged.get(legacy_key) or fallback or defaults.get(key, "")).strip()
+    configured = str(
+        settings.get(key)
+        or settings.get(legacy_key)
+        or fallback
+        or defaults.get(key, "")
+    ).strip()
     if configured:
         return configured
     return fallback or defaults.get(key, "")
@@ -157,10 +163,10 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
 
     # ========== 1. EXTRACT SHOP INFO AND CALCULATE TOTALS ==========
     shop = _safe_shop_info(sale_data)
-    shop_name = html.escape(shop["shop_name"] or "SUPER STATIONERS & SPORTS")
+    shop_name = html.escape(shop["shop_name"] or "Business Name")
     shop_branch = html.escape(shop["branch_location"] or "")
     shop_address = html.escape(shop["shop_address"] or "")
-    shop_contact = html.escape(shop["shop_phone"] or "0321-6203640")
+    shop_contact = html.escape(shop["shop_phone"] or "")
     receipt_header = html.escape(shop["receipt_header_notes"] or "")
     receipt_footer = html.escape(shop["receipt_footer_notes"] or "")
 
@@ -171,20 +177,31 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
     date_str = str(sale_data.get("date") or datetime.now().strftime("%d-%b-%Y %I:%M %p"))
 
     items = sale_data.get("items", []) or []
-    discount = _safe_float(sale_data.get("discount", 0.0))
+    discount = _safe_float(
+        sale_data.get("discount", sale_data.get("cart_discount", sale_data.get("discount_amount", 0.0)))
+    )
 
     # Gross total: trust the value passed in, but recompute from items if
     # it is missing/zero so a receipt never shows Rs 0.00 by mistake.
-    gross = _safe_float(sale_data.get("gross", sale_data.get("gross_total", 0.0)))
+    gross = _safe_float(sale_data.get("gross_total", 0.0))
     if gross <= 0 and items:
         gross = sum(
-            _safe_float(item.get("qty", item.get("quantity", 1))) * _safe_float(item.get("price", 0))
+            _safe_float(item.get("qty", item.get("quantity", 1)))
+            * _safe_float(item.get("price", item.get("unit_price", 0)))
             for item in items
         )
+    if gross <= 0:
+        gross = _safe_float(sale_data.get("gross", 0.0))
 
-    net = _safe_float(sale_data.get("net", sale_data.get("net_total", 0.0)))
-    if net <= 0:
-        net = gross - discount
+    # Prefer the invoice's persisted totals and legacy net alias before deriving.
+    if sale_data.get("net_total") is not None:
+        net = _safe_float(sale_data.get("net_total"))
+    elif sale_data.get("net") is not None:
+        net = _safe_float(sale_data.get("net"))
+    elif discount > 0:
+        net = max(0.0, gross - discount)
+    else:
+        net = gross
 
     payment_summary = resolve_payment_breakdown(
         net,
@@ -194,6 +211,7 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
     paid_amount = _safe_float(payment_summary.get("paid_amount", 0.0))
     credit_amount = _safe_float(payment_summary.get("credit_amount", 0.0))
     payment_status = str(payment_summary.get("payment_status", "FULL CASH"))
+    today_remaining = max(0.0, gross - paid_amount)
 
     # ========== 2. BUILD ITEMS TABLE HTML ==========
     items_html = ""
@@ -238,20 +256,24 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
     # Build conditional discount row
     discount_row = ""
     if discount > 0.01:
-        discount_row = f'        <tr style="font-size:11px; font-weight:bold;"><td style="text-align:left;">DISCOUNT</td><td style="text-align:right;">Rs. {discount:,.2f}</td></tr>\n'
+        discount_row = f'        <tr class="summary-row" style="font-size:11px; font-weight:bold;"><td style="text-align:left;">DISCOUNT</td><td style="text-align:right;">Rs. {discount:,.2f}</td></tr>\n'
     
+    paid_row = f'''        <tr style="font-size:11px; font-weight:bold;">
+            <td style="text-align:left;">PAID AMOUNT</td>
+            <td style="text-align:right;">Rs. {paid_amount:,.2f}</td>
+        </tr>
+'''
+
     # Build conditional khata rows (only for credit customers)
     khata_rows = ""
     if credit_amount > 0.01:
-        previous_khata = _safe_float(sale_data.get("previous_khata", sale_data.get("previous_khata_balance", 0.0)))
-        total_khata_due = _safe_float(sale_data.get("total_khata_due", previous_khata + credit_amount))
+        previous_khata = _safe_float(
+            sale_data.get("prev_khata", sale_data.get("previous_khata", sale_data.get("previous_khata_balance", 0.0)))
+        )
+        total_khata_due = previous_khata + today_remaining
         khata_rows = f"""        <tr style="font-size:11px; font-weight:bold; border-top:1px solid #000000;">
             <td style="text-align:left;">PREV KHATA</td>
             <td style="text-align:right;">Rs. {previous_khata:,.2f}</td>
-        </tr>
-        <tr style="font-size:11px; font-weight:bold;">
-            <td style="text-align:left;">TODAY CREDIT</td>
-            <td style="text-align:right;">Rs. {credit_amount:,.2f}</td>
         </tr>
         <tr style="font-size:14px; border-bottom:1px solid #000000; font-weight:900;">
             <td style="text-align:left;">TOTAL KHATA DUE</td>
@@ -318,8 +340,8 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
             max-width: 100%;
         }}
         .shop-name {{
-            font-size: 15px;
-            font-weight: 900;
+            font-size: 20px;
+            font-weight: bold;
             text-align: center;
             word-wrap: break-word;
             overflow-wrap: anywhere;
@@ -340,10 +362,13 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
             max-width: 100%;
             table-layout: fixed;
             margin-top: 4px;
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
         }}
         .items-box th {{
-            background: #000000;
-            color: #fff;
+            background: #000000 !important;
+            background-color: #000000 !important;
+            color: #FFFFFF !important;
             font-size: 11.5px;
             font-family: 'Consolas', 'Courier New', 'Arial', sans-serif;
             font-weight: 600;
@@ -422,7 +447,7 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
         {f'<div class="meta-line">{shop_address}</div>' if shop_address else ''}
         {f'<div class="meta-line">TEL: {shop_contact}</div>' if shop_contact else ''}
         <div class="meta-line">INVOICE #: {invoice_no}</div>
-        <div class="meta-line">CUSTOMER: {customer_name}</div>
+        <div class="meta-line"><span style="border:1px solid #000000;">CUSTOMER: {customer_name}</span></div>
         <div class="meta-line">DATE: {html.escape(date_str)}</div>
     </div>
 
@@ -448,13 +473,14 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
             <td style="text-align:left;">GROSS TOTAL</td>
             <td style="text-align:right;">Rs. {gross:,.2f}</td>
         </tr>
-{discount_row}        <tr class="net-total">
-            <td style="text-align:left;">NET TOTAL</td>
-            <td style="text-align:right;">Rs. {net:,.2f}</td>
+{paid_row}        <tr class="net-total">
+            <td style="text-align:left;">TODAY'S REMAINING</td>
+            <td style="text-align:right;">Rs. {today_remaining:,.2f}</td>
         </tr>
-{khata_rows}    </table>
+{khata_rows}{discount_row}    </table>
 
     <div class="footer-message">{footer_text.upper()}</div>
+    <div style="text-align: center; font-size: 11px; font-weight: bold; margin-top: 10px; border-top: 1px dashed black; padding-top: 5px;">POWERED BY ITALO DIGITAL</div>
     </div>
 </body>
 </html>

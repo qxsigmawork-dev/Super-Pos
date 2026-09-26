@@ -59,7 +59,8 @@ class MainDashboardView(QWidget):
         self.db = db_manager or DatabaseManager(sqlite3.connect(str(DB_PATH)))
 
         # --- Window & Font Setup ---
-        self.setWindowTitle("Super Stationers & Sports - Main Dashboard")
+        configured_shop_name = str(self.db.get_setting("shop_name", "SuperPOS") or "SuperPOS").strip()
+        self.setWindowTitle(f"{configured_shop_name} | POS System")
         QFontDatabase.addApplicationFont(str(get_resource_path("assets/fonts/Oswald-Regular.ttf")))
         
         # --- Main Layout & Styling ---
@@ -198,8 +199,8 @@ class MainDashboardView(QWidget):
 
     def update_header_branding(self) -> None:
         """Refresh the header title and city badge from persisted business settings."""
-        shop_name = self.db.get_setting("shop_name", "SUPER STATIONERS & SPORTS")
-        shop_city = self.db.get_setting("shop_city", "LALAMUSA")
+        shop_name = str(self.db.get_setting("shop_name", "SuperPOS") or "SuperPOS").strip()
+        shop_city = str(self.db.get_setting("shop_city", "Location not set") or "Location not set").strip()
         self.lbl_header_title.setText(shop_name.upper())
         self.lbl_header_badge.setText(shop_city.upper())
 
@@ -403,6 +404,17 @@ class MainDashboardView(QWidget):
 
             if net_total_col and date_col:
                 total_sales = self._safe_sum(cursor, sale_table, net_total_col, date_col)
+                if self._table_exists(cursor, "sale_returns"):
+                    return_columns = self._table_columns(cursor, "sale_returns")
+                    return_amount_col = "return_amount" if "return_amount" in return_columns else None
+                    return_date_col = "return_date" if "return_date" in return_columns else None
+                    if return_amount_col and return_date_col:
+                        total_sales -= self._safe_sum(
+                            cursor,
+                            "sale_returns",
+                            return_amount_col,
+                            return_date_col,
+                        )
                 if "payment_method" in sale_columns:
                     cash_sales = self._safe_sum(cursor, sale_table, net_total_col, date_col, "AND payment_method = 'Cash'")
                     khata_sales = self._safe_sum(cursor, sale_table, net_total_col, date_col, "AND payment_method = 'Khata'")
@@ -580,7 +592,12 @@ class MainDashboardView(QWidget):
         )
     def open_db_config(self): return self._launch_fresh("db_config", DatabaseHubWidget)
     def open_database_hub(self): return self._launch_fresh("database_hub", DatabaseHubWidget)
-    def open_ai_assistant(self): return self._launch_fresh("ai_assistant", AIAssistantWidget)
+    def open_ai_assistant(self):
+        return self._launch_fresh(
+            "ai_assistant",
+            lambda: AIAssistantWidget(db=self.db),
+            maximized=True,
+        )
     def open_messaging(self):
         db = sqlite3.connect(str(DB_PATH)) if DB_PATH else None
         return self._launch_fresh("messaging", lambda: MessagingWidget(db=db, parent=self))
@@ -686,12 +703,13 @@ class MainWindow(QMainWindow):
 
     def __init__(self, user_info: dict):
         super().__init__()
-        self.setWindowTitle("Super Stationers & Sports")
         self.resize(1400, 850)
         self.setStyleSheet("QMainWindow { background:#F8FAFC; }")
 
         self.db = sqlite3.connect(str(DB_PATH))
         self.db_manager = DatabaseManager(self.db)
+        shop_name = str(self.db_manager.get_setting("shop_name", "SuperPOS") or "SuperPOS").strip()
+        self.setWindowTitle(f"{shop_name} | POS System")
         threading.Thread(target=self.db_manager.get_voice_catalog_context, daemon=True).start()
         self.dashboard_widget = MainDashboardView(user_info, db_manager=self.db_manager)
         self.dashboard_widget.logout_requested.connect(self.logout_requested)

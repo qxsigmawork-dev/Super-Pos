@@ -86,11 +86,11 @@ def _try_local_bridge(phone: str, message: str) -> bool:
         return False
     
     try:
-        bridge_url = "http://127.0.0.1:3000/send"
+        bridge_url = "http://127.0.0.1:3000/send-message"
         _log(f"Attempting local WhatsApp bridge for {phone}.")
         response = requests.post(
             bridge_url,
-            json={"phone": phone, "message": message},
+            json={"number": phone, "message": message},
             timeout=5  # Quick timeout to not block checkout
         )
         

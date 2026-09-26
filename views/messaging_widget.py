@@ -1,877 +1,1068 @@
-"""
-WhatsApp Messaging Hub and Silent Background Dispatch Engine.
-Provides a 2-tab interface for bulk khata reminders and direct messaging.
-"""
+"""Modern messaging UI placeholder with a clean two-tab layout."""
+
 from __future__ import annotations
 
-import json
-import sqlite3
-from datetime import datetime
-from pathlib import Path
-from typing import Any
-
-from PySide6.QtCore import Qt, QSize, Signal, QThread
-from PySide6.QtGui import QFont, QIcon, QColor
+from PySide6.QtCore import QMarginsF, Qt, QSize, Signal, QTimer, QThread
+from PySide6.QtGui import QPageLayout, QPageSize, QPixmap, QTextDocument
+from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QLabel, QPushButton,
-    QCheckBox, QTableWidget, QTableWidgetItem, QTextEdit, QLineEdit,
-    QProgressBar, QTextBrowser, QMessageBox, QHeaderView, QAbstractItemView,
-    QFormLayout, QGroupBox, QFrame, QSplitter, QRadioButton
+    QApplication,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+    QHeaderView,
 )
 
-from utils.db_path_resolver import get_resource_path
-from services.whatsapp_service import WhatsAppDispatchWorker, WhatsAppSessionManager, format_pakistan_phone
-from database.db_manager import DatabaseManager, get_shop_metadata
 
+class ApiRequestThread(QThread):
+    """Run one HTTP request without blocking the Qt event loop."""
 
-class WhatsAppSessionWorker(QThread):
-    """Run session actions outside the UI thread; QR login can take minutes."""
+    result_ready = Signal(object, dict)
 
-    completed = Signal(bool, str)
-
-    def __init__(self, manager: WhatsAppSessionManager, action: str):
-        super().__init__()
-        self.manager = manager
-        self.action = action
+    def __init__(self, url: str, method: str = "GET", data: dict | None = None, parent=None):
+        super().__init__(parent)
+        self.url = url
+        self.method = method.upper()
+        self.data = data
 
     def run(self):
         try:
-            if self.action == "login":
-                result = self.manager.login_with_qr()
-            elif self.action == "logout":
-                result = self.manager.logout()
-            else:
-                result = self.manager.check_status()
-            self.completed.emit(*result)
-        except Exception as exc:
-            self.completed.emit(False, str(exc))
+            import requests
+
+            request = getattr(requests, self.method.lower())
+            request_args = {"timeout": 2}
+            if self.data is not None:
+                request_args["json"] = self.data
+            response = request(self.url, **request_args)
+            response.raise_for_status()
+            result = response.json()
+            if not isinstance(result, dict):
+                result = {"result": result}
+            result.setdefault("http_status", response.status_code)
+        except Exception as error:
+            result = {"status": "error", "message": str(error)}
+        self.result_ready.emit(self, result)
 
 
 class MessagingWidget(QWidget):
-    """Main WhatsApp Messaging Hub with bulk khata reminders and direct messaging."""
+    """Modern placeholder messaging UI for khata and quick message sending."""
+
     back_requested = Signal()
 
-    def __init__(self, db: sqlite3.Connection | None = None, parent=None):
+    def __init__(self, db, parent=None):
         super().__init__(parent)
         self.db = db
-        if self.db is not None:
-            DatabaseManager(self.db).ensure_customer_balance_columns()
-        self.setWindowTitle("📱 WhatsApp Messaging Hub")
-        self.setWindowIcon(QIcon(str(get_resource_path("assets/messaging.png"))))
-        self.resize(1000, 700)
+        self.customer_rows = []
+        self._api_threads = []
+        self._api_request_callbacks = {}
+        self._status_request_pending = False
 
-        # === Force Opaque Solid Background ===
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setAutoFillBackground(True)
-        self.setStyleSheet("""
-            MessagingWidget {
+        self.setWindowTitle("Messages")
+        self.resize(1200, 760)
+        self.setStyleSheet(
+            """
+            QWidget {
                 background-color: #F8FAFC;
                 color: #0F172A;
-            }
-        """)
-
-        self.dispatch_worker = None
-        self.dispatch_thread = None
-        self.session_manager = WhatsAppSessionManager()
-        self.session_worker = None
-
-        self._init_ui()
-        self._load_customers()
-        self._apply_stylesheet()
-
-    def _init_ui(self):
-        """Initialize the tabbed messaging interface."""
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-
-        # === TOP HEADER BAR ===
-        header_frame = QFrame()
-        header_frame.setStyleSheet("""
-            QFrame {
-                background-color: #FFFFFF;
-                border-bottom: 2px solid #00D2FF;
-            }
-        """)
-        header_frame.setFixedHeight(60)
-        header_layout = QHBoxLayout(header_frame)
-        header_layout.setContentsMargins(16, 8, 16, 8)
-        header_layout.setSpacing(12)
-
-        self.back_button = QPushButton("⬅ Back to Dashboard")
-        self.back_button.setFixedWidth(160)
-        self.back_button.setFixedHeight(44)
-        self.back_button.setStyleSheet("""
-            QPushButton {
-                background-color: #3B82F6;
-                color: #FFFFFF;
-                font-weight: 700;
-                border: none;
-                border-radius: 6px;
-                padding: 8px 12px;
-                font-size: 11px;
-            }
-            QPushButton:hover { background-color: #2563EB; }
-            QPushButton:pressed { background-color: #1D4ED8; }
-        """)
-        self.back_button.clicked.connect(self._on_back_clicked)
-        header_layout.addWidget(self.back_button)
-
-        title_label = QLabel("📱 WhatsApp Messaging & Khata Reminders")
-        title_label.setStyleSheet("""
-            QLabel {
-                color: #0F172A;
-                font-weight: 700;
-                font-size: 14px;
-                background-color: transparent;
-                border: none;
-            }
-        """)
-        header_layout.addWidget(title_label)
-        header_layout.addStretch()
-
-        main_layout.addWidget(header_frame)
-
-        # === CONTENT AREA ===
-        content_frame = QFrame()
-        content_frame.setStyleSheet("""
-            QFrame {
-                background-color: #F8FAFC;
-                border: none;
-            }
-        """)
-        content_layout = QVBoxLayout(content_frame)
-        content_layout.setContentsMargins(16, 16, 16, 16)
-        content_layout.setSpacing(12)
-
-        # === TAB WIDGET ===
-        self.tabs = QTabWidget()
-        self.tabs.setStyleSheet("""
-            QTabWidget {
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
-                border-radius: 6px;
-            }
-            QTabBar {
-                background-color: #F1F5F9;
-            }
-            QTabBar::tab {
-                padding: 8px 16px;
-                font-weight: 600;
-                background-color: #E2E8F0;
-                color: #475569;
-                border: none;
-                margin-right: 2px;
-            }
-            QTabBar::tab:selected {
-                background-color: #00D2FF;
-                color: #FFFFFF;
-            }
-            QTabBar::tab:hover:!selected {
-                background-color: #CBD5E1;
+                font-family: 'Segoe UI';
             }
             QTabWidget::pane {
-                border: none;
-                background-color: #FFFFFF;
-            }
-        """)
-
-        # Tab 1: Bulk Khata Reminders
-        tab1 = self._build_bulk_khata_tab()
-        self.tabs.addTab(tab1, "📋 Bulk Khata Reminders & Statements")
-
-        # Tab 2: Direct Message
-        tab2 = self._build_direct_message_tab()
-        self.tabs.addTab(tab2, "💬 Single Direct Message")
-
-        tab3 = self._build_whatsapp_session_tab()
-        self.tabs.addTab(tab3, "🔐 WhatsApp Web Login / Session")
-
-        content_layout.addWidget(self.tabs)
-
-        # === STATUS LOG CONSOLE ===
-        console_label = QLabel("📊 Real-Time Dispatch Log")
-        console_label.setStyleSheet("font-weight: 700; font-size: 12px; color: #0F172A;")
-        content_layout.addWidget(console_label)
-
-        self.log_console = QTextBrowser()
-        self.log_console.setMaximumHeight(120)
-        self.log_console.setFont(QFont("Courier New", 9))
-        self.log_console.setStyleSheet("""
-            QTextBrowser {
-                background-color: #1E293B;
-                color: #00FF00;
-                border: 2px solid #334155;
-                border-radius: 4px;
-                padding: 8px;
-            }
-        """)
-        content_layout.addWidget(self.log_console)
-
-        main_layout.addWidget(content_frame, 1)
-
-    def _build_whatsapp_session_tab(self) -> QWidget:
-        """Build persistent WhatsApp Web login/session controls."""
-        container = QWidget()
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(28, 28, 28, 28)
-        layout.setSpacing(18)
-
-        heading = QLabel("WhatsApp Web Session")
-        heading.setStyleSheet("font-size:18px; font-weight:700; color:#0F172A;")
-        layout.addWidget(heading)
-        description = QLabel(
-            "Link WhatsApp once by scanning its QR code. Future messages use the "
-            "saved local session silently in the background."
-        )
-        description.setWordWrap(True)
-        description.setStyleSheet("color:#475569; font-size:12px;")
-        layout.addWidget(description)
-
-        self.session_status_badge = QLabel("🔴 Not Logged In")
-        self.session_status_badge.setStyleSheet(
-            "background:#FEE2E2; color:#991B1B; border-radius:8px; padding:12px; font-weight:700; font-size:14px;"
-        )
-        layout.addWidget(self.session_status_badge)
-
-        self.link_session_button = QPushButton("📲 Scan QR Code / Link Device")
-        self.check_session_button = QPushButton("🔄 Check Status")
-        self.logout_session_button = QPushButton("🚪 Disconnect / Logout")
-        for button in (self.link_session_button, self.check_session_button, self.logout_session_button):
-            button.setMinimumHeight(44)
-        self.link_session_button.setStyleSheet("background:#16A34A; color:white; font-weight:700; border:0; border-radius:6px;")
-        self.check_session_button.setStyleSheet("background:#2563EB; color:white; font-weight:700; border:0; border-radius:6px;")
-        self.logout_session_button.setStyleSheet("background:#DC2626; color:white; font-weight:700; border:0; border-radius:6px;")
-        self.link_session_button.clicked.connect(lambda: self._run_session_action("login"))
-        self.check_session_button.clicked.connect(lambda: self._run_session_action("status"))
-        self.logout_session_button.clicked.connect(lambda: self._run_session_action("logout"))
-        layout.addWidget(self.link_session_button)
-        layout.addWidget(self.check_session_button)
-        layout.addWidget(self.logout_session_button)
-        layout.addStretch()
-
-        return container
-
-    def _run_session_action(self, action: str) -> None:
-        # SAFE THREAD RUNNING CHECK: Protect against RuntimeError if C++ object already deleted
-        worker_is_running = False
-        if self.session_worker is not None:
-            try:
-                worker_is_running = self.session_worker.isRunning()
-            except RuntimeError:
-                # C++ object has been deleted by deleteLater(), clean up the reference
-                self.session_worker = None
-        
-        if worker_is_running:
-            QMessageBox.information(self, "WhatsApp Session", "A session action is already running.")
-            return
-        if action == "logout":
-            answer = QMessageBox.question(self, "Disconnect WhatsApp", "Remove this PC's saved WhatsApp session?")
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-        self.link_session_button.setEnabled(False)
-        self.check_session_button.setEnabled(False)
-        self.logout_session_button.setEnabled(False)
-        self.session_status_badge.setText("Checking WhatsApp session...")
-        self.session_worker = WhatsAppSessionWorker(self.session_manager, action)
-        self.session_worker.completed.connect(self._on_session_action_completed)
-        # CLEANUP HOOK: Reset worker reference when thread finishes to prevent stale references
-        self.session_worker.finished.connect(lambda: self._cleanup_session_worker())
-        self.session_worker.finished.connect(self.session_worker.deleteLater)
-        self.session_worker.start()
-
-    def _on_session_action_completed(self, active: bool, message: str) -> None:
-        self.link_session_button.setEnabled(True)
-        self.check_session_button.setEnabled(True)
-        self.logout_session_button.setEnabled(True)
-        if active:
-            self.session_status_badge.setText("🟢 Active Session")
-            self.session_status_badge.setStyleSheet("background:#DCFCE7; color:#166534; border-radius:8px; padding:12px; font-weight:700; font-size:14px;")
-        else:
-            self.session_status_badge.setText("🔴 Not Logged In")
-            self.session_status_badge.setStyleSheet("background:#FEE2E2; color:#991B1B; border-radius:8px; padding:12px; font-weight:700; font-size:14px;")
-        self._log(message)
-
-    def _cleanup_session_worker(self) -> None:
-        """Cleanup handler called when session_worker thread finishes.
-        
-        Resets the worker reference to None to prevent accessing a deleted C++ object
-        on subsequent calls to _run_session_action().
-        """
-        try:
-            self.session_worker = None
-        except Exception:
-            pass
-
-    def _build_bulk_khata_tab(self) -> QWidget:
-        """Build Tab 1: Bulk Khata Reminders & Statements."""
-        container = QWidget()
-        container.setStyleSheet("""
-            QWidget {
-                background-color: #FFFFFF;
-            }
-        """)
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(12)
-
-        # --- Top Control Bar ---
-        top_bar_frame = QFrame()
-        top_bar_frame.setStyleSheet("""
-            QFrame {
-                background-color: #FFFFFF;
                 border: 1px solid #E2E8F0;
-                border-radius: 4px;
+                border-radius: 12px;
+                background: #FFFFFF;
             }
-        """)
-        top_bar = QHBoxLayout(top_bar_frame)
-        top_bar.setContentsMargins(8, 6, 8, 6)
-        top_bar.setSpacing(8)
-
-        self.select_all_checkbox = QCheckBox("Select All")
-        self.select_all_checkbox.setStyleSheet("""
-            QCheckBox {
-                background-color: transparent;
-                color: #0F172A;
+            QTabBar::tab {
+                background: #E2E8F0;
+                color: #334155;
+                border: none;
+                padding: 10px 18px;
+                margin-right: 4px;
+                border-top-left-radius: 8px;
+                border-top-right-radius: 8px;
                 font-weight: 600;
             }
-        """)
-        self.select_all_checkbox.stateChanged.connect(self._on_select_all_toggled)
-        top_bar.addWidget(self.select_all_checkbox)
-
-        self.customer_filter_balanced = QRadioButton("Sirf Udhar/Khata wale (Balance > 0)")
-        self.customer_filter_balanced.setChecked(True)
-        self.customer_filter_balanced.toggled.connect(self._load_customers)
-        top_bar.addWidget(self.customer_filter_balanced)
-
-        self.customer_filter_all = QRadioButton("Tamam Customers (All)")
-        self.customer_filter_all.toggled.connect(self._load_customers)
-        top_bar.addWidget(self.customer_filter_all)
-
-        refresh_btn = QPushButton("🔄 Refresh List")
-        refresh_btn.setFixedWidth(140)
-        refresh_btn.setFixedHeight(36)
-        refresh_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #06B6D4;
+            QTabBar::tab:selected {
+                background: #2563EB;
                 color: #FFFFFF;
-                font-weight: 600;
+            }
+            QSplitter::handle {
+                background: #E2E8F0;
+            }
+            QLabel {
+                color: #0F172A;
+            }
+            QLineEdit, QTextEdit, QListWidget, QTableWidget {
+                border: 1px solid #CBD5E1;
+                border-radius: 10px;
+                background: #FFFFFF;
+                padding: 8px;
+            }
+            QLineEdit:focus, QTextEdit:focus, QListWidget:focus, QTableWidget:focus {
+                border: 2px solid #60A5FA;
+            }
+            QPushButton {
                 border: none;
-                border-radius: 4px;
-                padding: 6px;
+                border-radius: 10px;
+                padding: 10px 16px;
+                font-weight: 600;
             }
-            QPushButton:hover { background-color: #0891B2; }
-        """)
-        refresh_btn.clicked.connect(self._load_customers)
-        top_bar.addWidget(refresh_btn)
-
-        top_bar.addStretch()
-
-        self.customer_count_badge = QLabel("0 Customers")
-        self.customer_count_badge.setStyleSheet("""
-            background: #06B6D4; color: #FFFFFF; padding: 4px 12px;
-            border-radius: 12px; font-weight: 700; font-size: 11px;
-        """)
-        top_bar.addWidget(self.customer_count_badge)
-
-        self.total_balance_badge = QLabel("Rs. 0.00")
-        self.total_balance_badge.setStyleSheet("""
-            background: #EC4899; color: #FFFFFF; padding: 4px 12px;
-            border-radius: 12px; font-weight: 700; font-size: 11px;
-        """)
-        top_bar.addWidget(self.total_balance_badge)
-
-        layout.addWidget(top_bar_frame)
-
-        # --- Customer Table ---
-        self.khata_table = QTableWidget()
-        self.khata_table.setColumnCount(5)
-        self.khata_table.setHorizontalHeaderLabels([
-            "✓", "Customer Name", "Phone Number", "Khata Balance", "Status"
-        ])
-        self.khata_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.khata_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.khata_table.setAlternatingRowColors(True)
-        self.khata_table.setStyleSheet("""
-            QTableWidget {
-                background-color: #FFFFFF;
-                gridline-color: #E2E8F0;
-                border: 1px solid #E2E8F0;
-                border-radius: 4px;
+            QPushButton:hover {
+                background-color: #1D4ED8;
             }
-            QTableWidget::item:selected { background-color: #E0F2FE; }
-            QHeaderView::section { background-color: #F1F5F9; padding: 6px; font-weight: 700; }
-        """)
-        layout.addWidget(self.khata_table)
-
-        # --- Message Template Box ---
-        template_group = QGroupBox("📝 Message Template")
-        template_group.setStyleSheet("""
-            QGroupBox {
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
-                border-radius: 6px;
-                font-weight: 700;
-                padding-top: 12px;
-                color: #0F172A;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 3px 0 3px;
-            }
-        """)
-        template_layout = QVBoxLayout(template_group)
-        template_layout.setContentsMargins(12, 8, 12, 12)
-
-        shop_name = str(get_shop_metadata().get("shop_name") or "Business Name")
-        self.template_edit = QTextEdit()
-        self.template_edit.setPlaceholderText(
-            f"Assalam-o-Alaikum {{name}}, {shop_name} ki taraf se aapka baqaya jaat balance "
-            "Rs. {balance} hai. Barah-e-karam jald ada karein. Shukriya!"
+            """
         )
-        self.template_edit.setText(
-            f"Assalam-o-Alaikum {{name}}, {shop_name} ki taraf se aapka baqaya jaat balance "
-            "Rs. {balance} hai. Barah-e-karam jald ada karein. Shukriya!"
+
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(18, 18, 18, 18)
+        main_layout.setSpacing(12)
+
+        self.back_button = QPushButton("← Back")
+        self.back_button.setStyleSheet(
+            "background-color: #E2E8F0; color: #0F172A; min-height: 36px; max-width: 120px;"
         )
-        self.template_edit.setMaximumHeight(80)
-        self.template_edit.setStyleSheet("""
-            QTextEdit {
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 4px;
-                padding: 8px;
-                color: #0F172A;
-            }
-            QTextEdit:focus {
-                border: 2px solid #06B6D4;
-                background-color: #ECFEFF;
-            }
-        """)
-        template_layout.addWidget(self.template_edit)
+        self.back_button.clicked.connect(self._request_back)
+        main_layout.addWidget(self.back_button, 0, Qt.AlignmentFlag.AlignLeft)
 
-        template_note = QLabel("💡 Variables: {name}, {balance}")
-        template_note.setStyleSheet("font-size: 10px; color: #64748B; background-color: transparent;")
-        template_layout.addWidget(template_note)
+        self.tabs = QTabWidget(self)
+        self.tabs.setTabPosition(QTabWidget.TabPosition.North)
+        self.tabs.setDocumentMode(True)
 
-        layout.addWidget(template_group)
+        self.khata_tab = self._build_khata_tab()
+        self.quick_tab = self._build_quick_message_tab()
+        self.whatsapp_setup_tab = self._build_whatsapp_setup_tab()
 
-        # --- Bottom Send Bar ---
-        bottom_bar_frame = QFrame()
-        bottom_bar_frame.setStyleSheet("""
-            QFrame {
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
-                border-radius: 4px;
-            }
-        """)
-        bottom_bar = QHBoxLayout(bottom_bar_frame)
-        bottom_bar.setContentsMargins(12, 12, 12, 12)
-        bottom_bar.setSpacing(12)
+        self.tabs.addTab(self.khata_tab, "Khata & Bills")
+        self.tabs.addTab(self.quick_tab, "Quick Message")
+        self.tabs.addTab(self.whatsapp_setup_tab, "WhatsApp Setup")
 
-        self.send_bulk_btn = QPushButton("🚀 Send WhatsApp Statements (Silent Background)")
-        self.send_bulk_btn.setMinimumHeight(42)
-        self.send_bulk_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #10B981; color: #FFFFFF; font-weight: 700;
-                border: none; border-radius: 6px; padding: 10px;
-            }
-            QPushButton:hover { background-color: #059669; }
-            QPushButton:pressed { background-color: #047857; }
-        """)
-        self.send_bulk_btn.clicked.connect(self._send_bulk_khata)
-        bottom_bar.addWidget(self.send_bulk_btn)
+        main_layout.addWidget(self.tabs)
+        self._load_customers()
 
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setMaximumWidth(250)
-        self.progress_bar.setStyleSheet("""
-            QProgressBar {
-                background-color: #E2E8F0; border: 1px solid #CBD5E1; border-radius: 4px;
-            }
-            QProgressBar::chunk { background-color: #06B6D4; }
-        """)
-        bottom_bar.addWidget(self.progress_bar)
+        self.whatsapp_status_timer = QTimer(self)
+        self.whatsapp_status_timer.setInterval(3000)
+        self.whatsapp_status_timer.timeout.connect(self._refresh_whatsapp_status)
+        self.whatsapp_status_timer.start()
 
-        self.status_label = QLabel("Ready")
-        self.status_label.setStyleSheet("color: #475569; font-weight: 600; background-color: transparent;")
-        bottom_bar.addWidget(self.status_label)
-
-        layout.addWidget(bottom_bar_frame)
-
-        return container
-
-    def _build_direct_message_tab(self) -> QWidget:
-        """Build Tab 2: Single Direct Message."""
+    def _build_whatsapp_setup_tab(self) -> QWidget:
         container = QWidget()
-        container.setStyleSheet("""
-            QWidget {
-                background-color: #FFFFFF;
-            }
-        """)
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(12)
-
-        # --- Phone Number Input ---
-        phone_group = QGroupBox("📞 Recipient Phone Number")
-        phone_group.setStyleSheet("""
-            QGroupBox {
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
-                border-radius: 6px;
-                font-weight: 700;
-                padding-top: 12px;
-                color: #0F172A;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 3px 0 3px;
-            }
-        """)
-        phone_layout = QFormLayout(phone_group)
-        phone_layout.setContentsMargins(12, 8, 12, 12)
-
-        self.direct_phone_input = QLineEdit()
-        self.direct_phone_input.setPlaceholderText("+923001234567 or 03001234567")
-        self.direct_phone_input.setStyleSheet("""
-            QLineEdit {
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 4px;
-                padding: 8px;
-                color: #0F172A;
-            }
-            QLineEdit:focus {
-                border: 2px solid #06B6D4;
-                background-color: #ECFEFF;
-            }
-        """)
-        phone_layout.addRow("Mobile Number:", self.direct_phone_input)
-
-        layout.addWidget(phone_group)
-
-        # --- Message Box ---
-        msg_group = QGroupBox("💬 Custom Message")
-        msg_group.setStyleSheet("""
-            QGroupBox {
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
-                border-radius: 6px;
-                font-weight: 700;
-                padding-top: 12px;
-                color: #0F172A;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 3px 0 3px;
-            }
-        """)
-        msg_layout = QVBoxLayout(msg_group)
-        msg_layout.setContentsMargins(12, 8, 12, 12)
-
-        self.direct_message_edit = QTextEdit()
-        self.direct_message_edit.setPlaceholderText("Type your custom WhatsApp message here...")
-        self.direct_message_edit.setStyleSheet("""
-            QTextEdit {
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 4px;
-                padding: 8px;
-                color: #0F172A;
-            }
-            QTextEdit:focus {
-                border: 2px solid #06B6D4;
-                background-color: #ECFEFF;
-            }
-        """)
-        msg_layout.addWidget(self.direct_message_edit)
-
-        layout.addWidget(msg_group)
-
-        # --- Send Button ---
-        bottom_bar_frame = QFrame()
-        bottom_bar_frame.setStyleSheet("""
-            QFrame {
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
-                border-radius: 4px;
-            }
-        """)
-        bottom_bar = QHBoxLayout(bottom_bar_frame)
-        bottom_bar.setContentsMargins(12, 12, 12, 12)
-        bottom_bar.setSpacing(12)
-        bottom_bar.addStretch()
-
-        self.send_direct_btn = QPushButton("📤 Send Now")
-        self.send_direct_btn.setMinimumHeight(42)
-        self.send_direct_btn.setFixedWidth(200)
-        self.send_direct_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #3B82F6; color: #FFFFFF; font-weight: 700;
-                border: none; border-radius: 6px; padding: 10px;
-            }
-            QPushButton:hover { background-color: #2563EB; }
-            QPushButton:pressed { background-color: #1D4ED8; }
-        """)
-        self.send_direct_btn.clicked.connect(self._send_direct_message)
-        bottom_bar.addWidget(self.send_direct_btn)
-
-        layout.addWidget(bottom_bar_frame)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(16)
         layout.addStretch()
 
+        self.whatsapp_status_label = QLabel("Status: Checking...")
+        self.whatsapp_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.whatsapp_status_label.setStyleSheet("font-size: 18px; font-weight: 700; color: #475569;")
+        layout.addWidget(self.whatsapp_status_label)
+
+        self.whatsapp_qr_label = QLabel()
+        self.whatsapp_qr_label.setFixedSize(300, 300)
+        self.whatsapp_qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.whatsapp_qr_label.setStyleSheet(
+            "background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 8px;"
+        )
+        self.whatsapp_qr_label.hide()
+        layout.addWidget(self.whatsapp_qr_label, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.whatsapp_logout_button = QPushButton("Logout / Disconnect")
+        self.whatsapp_logout_button.setStyleSheet(
+            "background-color: #DC2626; color: white; min-height: 42px;"
+        )
+        self.whatsapp_logout_button.clicked.connect(self._logout_whatsapp)
+        self.whatsapp_logout_button.hide()
+        layout.addWidget(self.whatsapp_logout_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch()
         return container
 
-    def _on_back_clicked(self):
-        """Handle back button click."""
+    def _start_api_request(self, url: str, method: str, data: dict | None, callback):
+        request_thread = ApiRequestThread(url, method, data, self)
+        self._api_threads.append(request_thread)
+        self._api_request_callbacks[request_thread] = callback
+        request_thread.result_ready.connect(self._handle_api_request_result)
+        request_thread.finished.connect(self._cleanup_api_threads)
+        request_thread.finished.connect(request_thread.deleteLater)
+        request_thread.start()
+
+    def _handle_api_request_result(self, request_thread, payload: dict):
+        callback = self._api_request_callbacks.pop(request_thread, None)
+        if callback:
+            callback(payload)
+
+    def _cleanup_api_threads(self):
+        self._api_threads = [thread for thread in self._api_threads if thread.isRunning()]
+
+    def _refresh_whatsapp_status(self):
+        if self._status_request_pending:
+            return
+        self._status_request_pending = True
+        self._start_api_request(
+            "http://127.0.0.1:3000/status",
+            "GET",
+            None,
+            self._on_whatsapp_status_response,
+        )
+
+    def _on_whatsapp_status_response(self, payload: dict):
+        self._status_request_pending = False
+        if payload.get("status") == "error":
+            self._displayed_whatsapp_qr = ""
+            self.whatsapp_qr_label.clear()
+            self.whatsapp_qr_label.hide()
+            self.whatsapp_logout_button.hide()
+            self.whatsapp_status_label.setText("Status: Bridge unavailable. Start the WhatsApp bridge.")
+            self.whatsapp_status_label.setStyleSheet(
+                "font-size: 14px; font-weight: 600; color: #B45309;"
+            )
+            return
+
+        status = payload.get("status", "disconnected")
+        qr_value = payload.get("qr", "")
+        if status == "connected":
+            self._displayed_whatsapp_qr = ""
+            self.whatsapp_qr_label.clear()
+            self.whatsapp_qr_label.hide()
+            self.whatsapp_status_label.setText("WhatsApp is Connected!")
+            self.whatsapp_status_label.setStyleSheet(
+                "font-size: 18px; font-weight: 700; color: #15803D;"
+            )
+            self.whatsapp_logout_button.show()
+        elif status == "waiting_for_scan" and qr_value:
+            self.whatsapp_status_label.setText("Status: Scan this QR code with WhatsApp")
+            self.whatsapp_status_label.setStyleSheet(
+                "font-size: 16px; font-weight: 700; color: #1E3A8A;"
+            )
+            self.whatsapp_logout_button.hide()
+            if qr_value != getattr(self, "_displayed_whatsapp_qr", ""):
+                try:
+                    import qrcode
+                    from PIL.ImageQt import ImageQt
+
+                    qr_image = qrcode.make(qr_value).convert("RGB")
+                    pixmap = QPixmap.fromImage(ImageQt(qr_image))
+                    self.whatsapp_qr_label.setPixmap(
+                        pixmap.scaled(
+                            self.whatsapp_qr_label.size(),
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    )
+                    self._displayed_whatsapp_qr = qr_value
+                except ImportError:
+                    self.whatsapp_status_label.setText(
+                        "Install dependencies: pip install qrcode pillow requests"
+                    )
+                    self.whatsapp_status_label.setStyleSheet(
+                        "font-size: 14px; font-weight: 600; color: #B45309;"
+                    )
+                    self.whatsapp_qr_label.hide()
+                    return
+            self.whatsapp_qr_label.show()
+        else:
+            self._displayed_whatsapp_qr = ""
+            self.whatsapp_qr_label.clear()
+            self.whatsapp_qr_label.hide()
+            self.whatsapp_logout_button.hide()
+            display_status = str(status).replace("_", " ").capitalize()
+            self.whatsapp_status_label.setText(f"Status: {display_status}")
+            self.whatsapp_status_label.setStyleSheet(
+                "font-size: 16px; font-weight: 600; color: #475569;"
+            )
+
+    def _logout_whatsapp(self):
+        self.whatsapp_logout_button.setEnabled(False)
+        self._start_api_request(
+            "http://127.0.0.1:3000/logout",
+            "POST",
+            {},
+            self._on_whatsapp_logout_response,
+        )
+
+    def _on_whatsapp_logout_response(self, payload: dict):
+        self.whatsapp_logout_button.setEnabled(True)
+        if payload.get("status") == "success":
+            self._displayed_whatsapp_qr = ""
+            self.whatsapp_qr_label.clear()
+            self.whatsapp_qr_label.hide()
+            self.whatsapp_logout_button.hide()
+            self.whatsapp_status_label.setText("Status: Disconnected; session cleared.")
+            self.whatsapp_status_label.setStyleSheet(
+                "font-size: 16px; font-weight: 600; color: #475569;"
+            )
+            return
+        QMessageBox.warning(
+            self,
+            "WhatsApp Logout Failed",
+            payload.get("message", "Could not disconnect WhatsApp."),
+        )
+
+    def _request_back(self):
         self.back_requested.emit()
 
-    def get_customers_for_messaging(self, only_credit_customers: bool = True) -> list[dict[str, Any]]:
-        """Return customer rows for bulk messaging without any hardcoded LIMIT."""
+    @staticmethod
+    def _format_phone_number(number: str | None) -> str:
+        clean_num = str(number or "").strip().replace(" ", "").replace("-", "")
+        if clean_num.startswith("03"):
+            return "92" + clean_num[1:]
+        if clean_num.startswith("+92"):
+            return clean_num[1:]
+        return clean_num
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.customer_list.clear()
+        self._load_customers()
+        self._filter_customers(self.search_input.text())
+
+    def _db_value(self, row, key):
+        if row is None:
+            return None
+        if isinstance(row, dict):
+            return row.get(key)
+        if hasattr(row, "keys"):
+            try:
+                return row[key]
+            except (KeyError, TypeError, IndexError):
+                return None
+        try:
+            index = row.keys().index(key) if hasattr(row, "keys") else None
+            if index is not None:
+                return row[index]
+        except Exception:
+            pass
+        try:
+            return row[0]
+        except Exception:
+            return None
+
+    def _db_fetchall(self, query, params=()):
         if self.db is None:
             return []
+        try:
+            if hasattr(self.db, "execute"):
+                return self.db.execute(query, params).fetchall()
+            if hasattr(self.db, "cursor"):
+                return self.db.cursor().execute(query, params).fetchall()
+        except Exception as exc:  # pragma: no cover - UI safety fallback
+            print(f"MessagingWidget DB query failed: {exc}")
+        return []
 
-        query = (
+    def _build_khata_tab(self) -> QWidget:
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        left_panel = QWidget()
+        left_panel.setObjectName("leftPanel")
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 8, 0)
+        left_layout.setSpacing(10)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search Khata Customers...")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(self._filter_customers)
+        left_layout.addWidget(self.search_input)
+
+        self.customer_list = QListWidget()
+        self.customer_list.setAlternatingRowColors(True)
+        self.customer_list.setStyleSheet(
             """
-            SELECT c.id, c.name, c.phone,
-                   COALESCE(c.opening_balance, 0) + COALESCE(SUM(l.debit), 0) - COALESCE(SUM(l.credit), 0) AS balance
-            FROM customers c
-            LEFT JOIN customer_ledger l ON l.customer_id = c.id
-            WHERE c.phone IS NOT NULL AND TRIM(c.phone) != ''
-            GROUP BY c.id, c.name, c.phone, c.opening_balance
+            QListWidget {
+                background: #FFFFFF;
+                alternate-background-color: #E6F2FF;
+                color: #0F172A;
+                selection-background-color: #BFDBFE;
+                selection-color: #0F172A;
+                border: 1px solid #CBD5E1;
+                border-radius: 10px;
+            }
+            QListWidget::item {
+                padding: 8px 10px;
+            }
             """
         )
-        params: list[Any] = []
+        self.customer_list.itemClicked.connect(self._on_customer_selected)
+        left_layout.addWidget(self.customer_list)
 
-        if only_credit_customers:
-            query += " HAVING balance > 0"
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(8, 0, 0, 0)
+        right_layout.setSpacing(12)
 
-        query += " ORDER BY balance DESC, c.name ASC"
+        summary_box = QWidget()
+        summary_box.setStyleSheet(
+            """
+            QWidget {
+                background: #F8FBFF;
+                border: 1px solid #DBEAFE;
+                border-radius: 12px;
+            }
+            """
+        )
+        summary_layout = QHBoxLayout(summary_box)
+        summary_layout.setContentsMargins(16, 16, 16, 16)
+        summary_layout.setSpacing(16)
 
-        rows = self.db.execute(query, params).fetchall()
-        customers: list[dict[str, Any]] = []
-        for customer_id, name, phone, balance in rows:
-            customers.append({
-                "id": customer_id,
-                "name": str(name or "").strip(),
-                "phone": str(phone or "").strip(),
-                "balance": float(balance or 0.0),
-            })
-        return customers
+        customer_title = QLabel("Customer Name")
+        customer_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #1E3A8A;")
+        self.customer_name_label = QLabel("No customer selected")
+        self.customer_name_label.setStyleSheet("font-size: 18px; font-weight: 700; color: #0F172A;")
+
+        self.total_balance_label = QLabel("Total Balance Due: Rs. 0")
+        self.total_balance_label.setStyleSheet("font-size: 12px; font-weight: 600; color: #DC2626;")
+        self.total_paid_label = QLabel("Total Paid: Rs. 0")
+        self.total_paid_label.setStyleSheet("font-size: 12px; font-weight: 600; color: #16A34A;")
+
+        summary_layout.addWidget(customer_title)
+        summary_layout.addWidget(self.customer_name_label)
+        summary_layout.addStretch()
+        summary_layout.addWidget(self.total_balance_label)
+        summary_layout.addWidget(self.total_paid_label)
+
+        right_layout.addWidget(summary_box)
+
+        actions_row = QWidget()
+        actions_layout = QHBoxLayout(actions_row)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        actions_layout.setSpacing(10)
+
+        self.send_statement_btn = QPushButton("Send Full Statement (WhatsApp)")
+        self.send_statement_btn.setStyleSheet(
+            "background-color: #2563EB; color: white; min-height: 42px;"
+        )
+        self.send_statement_btn.clicked.connect(self._send_statement_whatsapp)
+
+        self.save_pdf_btn = QPushButton("Save Statement as PDF")
+        self.save_pdf_btn.setStyleSheet(
+            "background-color: #E2E8F0; color: #0F172A; min-height: 42px;"
+        )
+        self.save_pdf_btn.clicked.connect(lambda checked=False: self._save_statement_pdf())
+
+        actions_layout.addWidget(self.send_statement_btn)
+        actions_layout.addWidget(self.save_pdf_btn)
+        actions_layout.addStretch()
+        right_layout.addWidget(actions_row)
+
+        self.bill_table = QTableWidget(0, 5)
+        self.bill_table.setHorizontalHeaderLabels(["Bill No", "Date", "Total Amount", "Paid", "Action"])
+        self.bill_table.setAlternatingRowColors(True)
+        self.bill_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.bill_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.bill_table.verticalHeader().setDefaultSectionSize(42)
+        self.bill_table.setColumnWidth(0, 110)
+        self.bill_table.setColumnWidth(1, 150)
+        self.bill_table.setColumnWidth(2, 150)
+        self.bill_table.setColumnWidth(3, 120)
+        self.bill_table.setColumnWidth(4, 170)
+        self.bill_table.horizontalHeader().setMinimumSectionSize(80)
+        self.bill_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        right_layout.addWidget(self.bill_table)
+
+        self.statement_preview = QTextEdit()
+        self.statement_preview.setReadOnly(True)
+        self.statement_preview.setPlainText("Select a customer to view their khata summary.")
+        self.statement_preview.setStyleSheet(
+            "background-color: #F8FAFC; color: #1E293B; border: 1px solid #E2E8F0; border-radius: 10px;"
+        )
+        right_layout.addWidget(self.statement_preview)
+
+        splitter.addWidget(left_panel)
+        splitter.addWidget(right_panel)
+        splitter.setSizes([300, 900])
+        layout.addWidget(splitter)
+
+        return container
+
+    def _build_quick_message_tab(self) -> QWidget:
+        container = QWidget()
+        container.setStyleSheet(
+            """
+            QWidget {
+                background: #FFFFFF;
+            }
+            QListWidget {
+                background: #FFFFFF;
+                alternate-background-color: #E6F2FF;
+                color: #0F172A;
+                selection-background-color: #BFDBFE;
+                selection-color: #0F172A;
+                border: 1px solid #CBD5E1;
+                border-radius: 10px;
+            }
+            QListWidget::item {
+                padding: 8px 10px;
+            }
+            """
+        )
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        templates_panel = QWidget()
+        templates_layout = QVBoxLayout(templates_panel)
+        templates_layout.setContentsMargins(0, 0, 8, 0)
+        templates_layout.setSpacing(10)
+
+        templates_label = QLabel("Quick Templates")
+        templates_label.setStyleSheet("font-size: 13px; font-weight: 700; color: #334155;")
+        templates_layout.addWidget(templates_label)
+
+        self.quick_templates = QListWidget()
+        self.quick_templates.setAlternatingRowColors(True)
+        template_messages = [
+            (
+                "Payment Reminder",
+                "Assalamualaikum, this is a friendly reminder about your outstanding balance. Please contact us to arrange payment. Thank you.",
+            ),
+            (
+                "New Stock Arrival",
+                "Assalamualaikum, new stock has arrived at our shop. Please get in touch or visit us to see what's available.",
+            ),
+            (
+                "Eid Greeting",
+                "Eid Mubarak to you and your family! Wishing you happiness, peace, and prosperity. Thank you for your continued support.",
+            ),
+            (
+                "General Update",
+                "Assalamualaikum, we have a quick update from our shop. Please contact us if you have any questions. Thank you.",
+            ),
+            (
+                "Order Follow-up",
+                "Hello, we're following up on your recent order. Please let us know if you need any assistance.",
+            ),
+        ]
+        for title, message in template_messages:
+            item = QListWidgetItem(title)
+            item.setData(Qt.ItemDataRole.UserRole, message)
+            self.quick_templates.addItem(item)
+        self.quick_templates.itemClicked.connect(self._on_quick_template_selected)
+        templates_layout.addWidget(self.quick_templates)
+
+        form_widget = QWidget()
+        form_layout = QVBoxLayout(form_widget)
+        form_layout.setContentsMargins(0, 8, 0, 0)
+        form_layout.setSpacing(14)
+
+        phone_label = QLabel("Phone Number")
+        phone_label.setStyleSheet("font-size: 12px; font-weight: 700; color: #334155;")
+        self.quick_phone_input = QLineEdit()
+        self.quick_phone_input.setPlaceholderText("+92...")
+        self.quick_phone_input.setMinimumHeight(42)
+
+        message_label = QLabel("Message Content")
+        message_label.setStyleSheet("font-size: 12px; font-weight: 700; color: #334155;")
+        self.quick_message_edit = QTextEdit()
+        self.quick_message_edit.setPlaceholderText("Write your message here...")
+        self.quick_message_edit.setMinimumHeight(180)
+
+        self.send_quick_message_btn = QPushButton("Send Message via WhatsApp")
+        self.send_quick_message_btn.setStyleSheet(
+            "background-color: #2563EB; color: white; min-height: 48px;"
+        )
+        self.send_quick_message_btn.clicked.connect(self._send_quick_message)
+
+        form_layout.addWidget(phone_label)
+        form_layout.addWidget(self.quick_phone_input)
+        form_layout.addWidget(message_label)
+        form_layout.addWidget(self.quick_message_edit)
+        form_layout.addWidget(self.send_quick_message_btn)
+
+        form_panel = QWidget()
+        form_panel_layout = QVBoxLayout(form_panel)
+        form_panel_layout.setContentsMargins(8, 0, 0, 0)
+        form_panel_layout.addWidget(form_widget, 0, Qt.AlignmentFlag.AlignTop)
+        form_panel_layout.addStretch()
+
+        splitter.addWidget(templates_panel)
+        splitter.addWidget(form_panel)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 7)
+        splitter.setSizes([300, 700])
+        layout.addWidget(splitter)
+
+        return container
+
+    def _on_quick_template_selected(self, item):
+        message = item.data(Qt.ItemDataRole.UserRole)
+        if message:
+            self.quick_message_edit.setPlainText(message)
 
     def _load_customers(self):
-        """Load customers into the bulk reminder table with optional debt-only filtering."""
+        self.customer_list.clear()
         if self.db is None:
+            self.customer_list.addItem("Database unavailable")
             return
 
-        only_credit_customers = self.customer_filter_balanced.isChecked()
-        customers = self.get_customers_for_messaging(only_credit_customers)
+        rows = self._db_fetchall(
+            """
+            SELECT c.id, c.name, c.phone,
+                   COALESCE(SUM(l.debit - l.credit), 0) AS balance
+            FROM customers c
+            LEFT JOIN customer_ledger l ON l.customer_id = c.id
+            GROUP BY c.id, c.name, c.phone
+            ORDER BY c.name COLLATE NOCASE
+            """
+        )
 
-        self.khata_table.setRowCount(0)
-        self.khata_table.setRowCount(len(customers))
+        if not rows:
+            self.customer_list.addItem("No customers found")
+            return
 
-        total_khata = 0.0
-        for row_idx, customer in enumerate(customers):
-            customer_id = customer["id"]
-            name = customer["name"]
-            phone = customer["phone"]
-            balance = customer["balance"]
-            total_khata += balance
+        self.customer_rows = []
+        for row in rows:
+            customer = {
+                "id": self._db_value(row, "id"),
+                "name": self._db_value(row, "name"),
+                "phone": self._db_value(row, "phone"),
+                "balance": float(self._db_value(row, "balance") or 0.0),
+            }
+            self.customer_rows.append(customer)
+            display_name = customer["name"] or "Unnamed Customer"
+            if customer["phone"]:
+                display_name = f"{display_name} ({customer['phone']})"
+            item = QListWidgetItem(display_name)
+            item.setData(Qt.ItemDataRole.UserRole, customer)
+            self.customer_list.addItem(item)
 
-            checkbox = QCheckBox()
-            cell_widget = QWidget()
-            cell_layout = QHBoxLayout(cell_widget)
-            cell_layout.setContentsMargins(0, 0, 0, 0)
-            cell_layout.addWidget(checkbox, alignment=Qt.AlignCenter)
-            self.khata_table.setCellWidget(row_idx, 0, cell_widget)
+        self.customer_list.setCurrentRow(0)
+        current_item = self.customer_list.currentItem()
+        if current_item is not None:
+            self._on_customer_selected(current_item)
 
-            name_item = QTableWidgetItem(str(name or ""))
-            name_item.setData(Qt.UserRole, customer_id)
-            self.khata_table.setItem(row_idx, 1, name_item)
-
-            phone_item = QTableWidgetItem(str(phone or ""))
-            self.khata_table.setItem(row_idx, 2, phone_item)
-
-            balance_item = QTableWidgetItem(f"Rs. {balance:,.2f}")
-            balance_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self.khata_table.setItem(row_idx, 3, balance_item)
-
-            status = "Outstanding" if balance > 0 else "Current"
-            status_item = QTableWidgetItem(status)
-            status_item.setTextAlignment(Qt.AlignCenter)
-            self.khata_table.setItem(row_idx, 4, status_item)
-
-        self.customer_count_badge.setText(f"Total Customers: {len(customers)}")
-        self.total_balance_badge.setText(f"Rs. {total_khata:,.2f}")
-
-    def _on_select_all_toggled(self):
-        """Toggle all customer checkboxes."""
-        is_checked = self.select_all_checkbox.isChecked()
-        for row_idx in range(self.khata_table.rowCount()):
-            checkbox = self.khata_table.cellWidget(row_idx, 0).findChild(QCheckBox)
-            if checkbox:
-                checkbox.setChecked(is_checked)
-
-    def _send_bulk_khata(self):
-        """Send khata reminders to all selected customers in the background."""
-        checked_rows = 0
-        skipped_missing_phone = 0
-        skipped_invalid_phone = 0
-        targets = []
-
-        for row_idx in range(self.khata_table.rowCount()):
-            checkbox = self.khata_table.cellWidget(row_idx, 0).findChild(QCheckBox)
-            if checkbox is None:
+    def _filter_customers(self, text: str):
+        query = text.strip().lower()
+        for i in range(self.customer_list.count()):
+            item = self.customer_list.item(i)
+            if not item:
                 continue
+            item.setHidden(query not in item.text().lower())
 
-            is_checked = checkbox.checkState() == Qt.CheckState.Checked
-            if not is_checked:
-                continue
+    def _on_customer_selected(self, item):
+        if item is None:
+            return
+        customer = item.data(Qt.ItemDataRole.UserRole)
+        if not customer:
+            return
 
-            checked_rows += 1
+        customer_id = customer.get("id")
+        customer_name = customer.get("name") or "Unnamed Customer"
+        balance = float(customer.get("balance") or 0.0)
 
-            name_item = self.khata_table.item(row_idx, 1)
-            phone_item = self.khata_table.item(row_idx, 2)
-            balance_item = self.khata_table.item(row_idx, 3)
+        total_paid = 0.0
+        if self.db is not None and customer_id is not None:
+            paid_row = self._db_fetchall(
+                "SELECT COALESCE(SUM(credit), 0) AS total_paid FROM customer_ledger WHERE customer_id = ?",
+                (customer_id,),
+            )
+            if paid_row:
+                total_paid = float(self._db_value(paid_row[0], "total_paid") or 0.0)
 
-            name = name_item.text().strip() if name_item is not None else "Customer"
-            phone = phone_item.text().strip() if phone_item is not None else ""
-            balance_text = balance_item.text() if balance_item is not None else ""
+        self.customer_name_label.setText(customer_name)
+        self.total_balance_label.setText(f"Total Balance Due: Rs. {balance:,.2f}")
+        self.total_paid_label.setText(f"Total Paid: Rs. {total_paid:,.2f}")
 
-            try:
-                balance = float(balance_text.replace("Rs. ", "").replace(",", "").replace(" ", "")) if balance_text else 0.0
-            except (TypeError, ValueError):
-                balance = 0.0
+        self.bill_table.setRowCount(0)
+        if self.db is not None and customer_id is not None:
+            invoice_rows = self._db_fetchall(
+                """
+                SELECT invoice_no,
+                       created_at,
+                       COALESCE(total_amount, net_total, gross_total, 0) AS total_amount,
+                       COALESCE(paid_amount, 0) AS paid_amount
+                FROM sales
+                WHERE customer_id = ?
+                ORDER BY created_at DESC, id DESC
+                """,
+                (customer_id,),
+            )
 
-            normalized_phone = format_pakistan_phone(phone)
-            if not normalized_phone:
-                raw_phone = str(phone).strip()
-                if not raw_phone or raw_phone.lower() == "n/a":
-                    skipped_missing_phone += 1
-                else:
-                    skipped_invalid_phone += 1
-                self._log(
-                    f"⚠️ Row {row_idx + 1} skipped for {name}: invalid phone '{phone}'"
+            if invoice_rows:
+                self.bill_table.setRowCount(len(invoice_rows))
+                for row_index, invoice_row in enumerate(invoice_rows):
+                    bill_no = self._db_value(invoice_row, "invoice_no") or "—"
+                    created_at = self._db_value(invoice_row, "created_at") or "—"
+                    total_amount = float(self._db_value(invoice_row, "total_amount") or 0.0)
+                    paid_amount = float(self._db_value(invoice_row, "paid_amount") or 0.0)
+
+                    self.bill_table.setItem(row_index, 0, QTableWidgetItem(str(bill_no)))
+                    self.bill_table.setItem(row_index, 1, QTableWidgetItem(str(created_at)[:10]))
+                    self.bill_table.setItem(row_index, 2, QTableWidgetItem(f"Rs. {total_amount:,.2f}"))
+                    self.bill_table.setItem(row_index, 3, QTableWidgetItem(f"Rs. {paid_amount:,.2f}"))
+
+                    bill_number = str(bill_no)
+                    action_btn = QPushButton("View Bill")
+                    action_btn.setMinimumWidth(105)
+                    action_btn.setStyleSheet(
+                        "background-color: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; "
+                        "border-radius: 4px; padding: 4px 8px; min-height: 28px; font-weight: 600;"
+                    )
+                    action_btn.clicked.connect(
+                        lambda checked=False, selected_bill=bill_number: self._view_bill_details(selected_bill)
+                    )
+                    action_container = QWidget()
+                    action_layout = QHBoxLayout(action_container)
+                    action_layout.setContentsMargins(2, 0, 2, 0)
+                    action_layout.setSpacing(0)
+                    action_layout.addStretch()
+                    action_layout.addWidget(action_btn)
+                    action_layout.addStretch()
+                    self.bill_table.setCellWidget(row_index, 4, action_container)
+                    self.bill_table.setRowHeight(row_index, 40)
+
+        statement_lines = [
+            f"Customer: {customer_name}",
+            f"Phone: {customer.get('phone') or 'Not saved'}",
+            f"Outstanding balance: Rs. {balance:,.2f}",
+            f"Total paid to date: Rs. {total_paid:,.2f}",
+            "",
+            "Recent khata summary:",
+        ]
+        if self.db is not None and customer_id is not None:
+            ledger_rows = self._db_fetchall(
+                """
+                SELECT transaction_date, debit, credit, note, description
+                FROM customer_ledger
+                WHERE customer_id = ?
+                ORDER BY transaction_date DESC, id DESC
+                LIMIT 8
+                """,
+                (customer_id,),
+            )
+            for ledger_row in ledger_rows:
+                date_value = (self._db_value(ledger_row, "transaction_date") or "")[:10]
+                debit_value = float(self._db_value(ledger_row, "debit") or 0.0)
+                credit_value = float(self._db_value(ledger_row, "credit") or 0.0)
+                note = self._db_value(ledger_row, "note") or self._db_value(ledger_row, "description") or "Ledger entry"
+                statement_lines.append(f"- {date_value}: +Rs. {debit_value:,.2f} / -Rs. {credit_value:,.2f} :: {note}")
+        if not statement_lines[-1].startswith("- "):
+            statement_lines.append("No ledger entries found for this customer yet.")
+        self.statement_preview.setPlainText("\n".join(statement_lines))
+
+    def _view_bill_details(self, bill_no: str) -> None:
+        bill_rows = self._db_fetchall(
+            """
+            SELECT id, invoice_no, customer_name, created_at,
+                   COALESCE(total_amount, net_total, gross_total, 0) AS total_amount,
+                   COALESCE(paid_amount, 0) AS paid_amount
+            FROM sales
+            WHERE invoice_no = ?
+            LIMIT 1
+            """,
+            (bill_no,),
+        )
+        if not bill_rows:
+            QMessageBox.warning(self, "Bill Not Found", f"Could not find bill {bill_no}.")
+            return
+
+        bill = bill_rows[0]
+        sale_id = self._db_value(bill, "id")
+        items = self._db_fetchall(
+            """
+            SELECT item_name, quantity, unit_price, total
+            FROM sale_items
+            WHERE sale_id = ?
+            ORDER BY id
+            """,
+            (sale_id,),
+        )
+
+        details = [
+            f"Bill: {self._db_value(bill, 'invoice_no') or bill_no}",
+            f"Customer: {self._db_value(bill, 'customer_name') or 'Customer'}",
+            f"Date: {self._db_value(bill, 'created_at') or '—'}",
+            "",
+            "Items:",
+        ]
+        if items:
+            for item in items:
+                item_name = self._db_value(item, "item_name") or "Item"
+                quantity = float(self._db_value(item, "quantity") or 0.0)
+                unit_price = float(self._db_value(item, "unit_price") or 0.0)
+                line_total = float(self._db_value(item, "total") or 0.0)
+                details.append(
+                    f"• {item_name} | Qty: {quantity:g} | "
+                    f"Unit: Rs. {unit_price:,.2f} | Total: Rs. {line_total:,.2f}"
                 )
-                continue
+        else:
+            details.append("Item details are not available for this bill.")
 
-            targets.append({"name": name, "phone": normalized_phone, "balance": balance})
+        total_amount = float(self._db_value(bill, "total_amount") or 0.0)
+        paid_amount = float(self._db_value(bill, "paid_amount") or 0.0)
+        details.extend(
+            [
+                "",
+                f"Total Bill: Rs. {total_amount:,.2f}",
+                f"Paid: Rs. {paid_amount:,.2f}",
+                f"Balance: Rs. {max(0.0, total_amount - paid_amount):,.2f}",
+            ]
+        )
+        QMessageBox.information(self, f"Bill {bill_no} Details", "\n".join(details))
 
-        if not targets:
-            QMessageBox.warning(
+    def _send_statement_whatsapp(self, checked=False):
+        from pathlib import Path
+        import tempfile
+
+        selected_item = self.customer_list.currentItem()
+        customer = selected_item.data(Qt.ItemDataRole.UserRole) if selected_item else None
+        if not customer:
+            QMessageBox.warning(self, "No Customer Selected", "Select a customer before sending a statement.")
+            return
+        phone = self._format_phone_number(customer.get("phone"))
+        if not phone:
+            QMessageBox.warning(self, "Phone Number Missing", "This customer does not have a valid WhatsApp phone number saved.")
+            return
+
+        customer_name = str(customer.get("name") or "Customer")
+        safe_name = "".join(character if character.isalnum() or character in "-_ " else "_" for character in customer_name).strip()
+        output_directory = Path(tempfile.gettempdir()) / "SuperPOS" / "statements"
+        output_directory.mkdir(parents=True, exist_ok=True)
+        file_path = output_directory / f"Statement_{safe_name or 'Customer'}.pdf"
+        generated_path = self._save_statement_pdf(output_path=file_path, show_success=False)
+        if not generated_path:
+            QMessageBox.warning(self, "PDF Generation Failed", "The customer statement could not be generated.")
+            return
+
+        self.send_statement_btn.setEnabled(False)
+
+        def handle_response(payload: dict):
+            Path(generated_path).unlink(missing_ok=True)
+            self.send_statement_btn.setEnabled(True)
+            if payload.get("status") == "success":
+                QMessageBox.information(self, "Statement Sent", "Statement Sent via WhatsApp")
+            else:
+                QMessageBox.warning(
+                    self,
+                    "WhatsApp Send Failed",
+                    payload.get("message", "The WhatsApp bridge rejected the statement."),
+                )
+
+        self._start_api_request(
+            "http://127.0.0.1:3000/send-pdf",
+            "POST",
+            {
+                "number": phone,
+                "pdf_path": str(Path(generated_path).resolve()),
+                "caption": f"Account statement for {customer_name}",
+                "filename": Path(generated_path).name,
+            },
+            handle_response,
+        )
+
+    def _save_statement_pdf(self, output_path=None, show_success=True):
+        from datetime import datetime
+        from html import escape
+        import json
+        from pathlib import Path
+
+        selected_item = self.customer_list.currentItem()
+        customer = selected_item.data(Qt.ItemDataRole.UserRole) if selected_item else None
+        if not customer:
+            QMessageBox.warning(self, "No Customer Selected", "Select a customer before saving a statement.")
+            return
+
+        customer_id = customer.get("id")
+        customer_name = str(customer.get("name") or "Customer")
+        phone = str(customer.get("phone") or "Not saved")
+        shop_name = "Business Name"
+        config_path = Path(__file__).resolve().parent.parent / "config.json"
+        try:
+            with config_path.open("r", encoding="utf-8") as config_file:
+                shop_name = str(json.load(config_file).get("shop_name") or shop_name).strip()
+        except (OSError, json.JSONDecodeError, AttributeError):
+            pass
+        safe_customer_name = "".join(
+            character if character.isalnum() or character in "-_ " else "_"
+            for character in customer_name
+        ).strip()
+        default_name = f"Statement_{safe_customer_name or 'Customer'}.pdf"
+        if output_path is None:
+            file_path, _ = QFileDialog.getSaveFileName(
                 self,
-                "No Valid WhatsApp Recipients",
-                (
-                    f"{checked_rows} row(s) were checked, but no valid customer phone numbers were found.\n\n"
-                    f"- Missing/blank phone numbers: {skipped_missing_phone}\n"
-                    f"- Invalid/short phone numbers: {skipped_invalid_phone}\n\n"
-                    "Please add a valid mobile number for the customer before sending the WhatsApp reminder."
-                ),
+                "Save PDF",
+                default_name,
+                "PDF Files (*.pdf)",
             )
-            self._log(
-                f"⚠️ Dispatch aborted: {checked_rows} checked row(s), {len(targets)} valid target(s), "
-                f"{skipped_missing_phone} missing, {skipped_invalid_phone} invalid."
+            if not file_path:
+                return None
+        else:
+            file_path = str(output_path)
+        if not file_path.lower().endswith(".pdf"):
+            file_path += ".pdf"
+
+        ledger_totals = self._db_fetchall(
+            """
+            SELECT COALESCE(SUM(debit - credit), 0) AS balance_due,
+                   COALESCE(SUM(credit), 0) AS total_paid
+            FROM customer_ledger
+            WHERE customer_id = ?
+            """,
+            (customer_id,),
+        )
+        balance_due = float(self._db_value(ledger_totals[0], "balance_due") or 0.0) if ledger_totals else 0.0
+        total_paid = float(self._db_value(ledger_totals[0], "total_paid") or 0.0) if ledger_totals else 0.0
+
+        ledger_rows = self._db_fetchall(
+            """
+            SELECT l.transaction_date, l.invoice_no, l.debit, l.credit,
+                   l.note, l.description,
+                   s.invoice_no AS sale_invoice_no
+            FROM customer_ledger AS l
+            LEFT JOIN sales AS s
+                ON s.invoice_no = l.invoice_no AND s.customer_id = l.customer_id
+            WHERE l.customer_id = ?
+            ORDER BY l.transaction_date ASC, l.id ASC
+            """,
+            (customer_id,),
+        )
+        table_rows = []
+        running_balance = 0.0
+        for entry in ledger_rows:
+            transaction_date = str(self._db_value(entry, "transaction_date") or "—")[:19]
+            invoice_no = str(self._db_value(entry, "invoice_no") or "").strip()
+            note = str(
+                self._db_value(entry, "description")
+                or self._db_value(entry, "note")
+                or ""
+            ).strip()
+            debit = float(self._db_value(entry, "debit") or 0.0)
+            credit = float(self._db_value(entry, "credit") or 0.0)
+            running_balance += debit - credit
+
+            if invoice_no.casefold() == "opening balance" or note.casefold() in {
+                "opening balance",
+                "previous udhar",
+            }:
+                description = "Opening Balance"
+            elif self._db_value(entry, "sale_invoice_no"):
+                description = f"Bill # {invoice_no}"
+            elif invoice_no.upper().startswith("M-"):
+                description = f"Manual Entry: {note or invoice_no}"
+            elif credit > 0 and debit <= 0:
+                description = "Payment Received"
+            elif debit > 0:
+                description = f"Manual Entry: {note or invoice_no or 'Ledger debit'}"
+            else:
+                description = note or invoice_no or "Ledger transaction"
+
+            table_rows.append(
+                "<tr>"
+                f"<td>{escape(transaction_date)}</td>"
+                f"<td>{escape(description)}</td>"
+                f"<td class='amount'>Rs. {debit:,.2f}</td>"
+                f"<td class='amount'>Rs. {credit:,.2f}</td>"
+                f"<td class='amount'>Rs. {running_balance:,.2f}</td>"
+                "</tr>"
             )
-            return
+        if not table_rows:
+            table_rows.append('<tr><td colspan="5" class="empty">No ledger transactions found.</td></tr>')
 
-        template = self.template_edit.toPlainText().strip()
-        if not template:
-            QMessageBox.warning(self, "No Template", "Please enter a message template.")
-            return
+        generated_at = datetime.now().strftime("%d %b %Y, %I:%M %p")
 
-        payloads = []
-        for row in targets:
-            message = template.format(name=row["name"], balance=f"{row['balance']:,.2f}")
-            payloads.append({"name": row["name"], "phone": row["phone"], "message": message})
+        document = QTextDocument(self)
+        document.setHtml(
+            "<html><head><style>"
+            "body { font-family: 'Segoe UI', Arial, sans-serif; font-size: 10pt; color: #1F2937; }"
+            ".page { width: 100%; padding: 20px; }"
+            ".shop-name { text-align: center; color: #4169E1; font-size: 28px; "
+            "font-weight: bold; text-transform: uppercase; margin-bottom: 5px; }"
+            ".statement-title { text-align: center; color: #374151; font-size: 15pt; "
+            "font-weight: bold; margin: 0 0 18px; }"
+            ".meta { margin: 4px 0; color: #374151; }"
+            ".summary { margin: 20px 0; width: 100%; }"
+            ".summary td { border: 1px solid #000; padding: 10px; width: 50%; }"
+            ".summary-label { color: #4B5563; font-size: 9pt; }"
+            ".summary-value { font-size: 13pt; font-weight: bold; margin-top: 4px; }"
+            "table { width: 100%; border-collapse: collapse; margin-top: 20px; }"
+            "th { background-color: #4169E1; color: white; padding: 10px; border: 1px solid #ddd; }"
+            "td { padding: 10px; border: 1px solid #ddd; text-align: left; }"
+            "td.amount { text-align: right; white-space: nowrap; }"
+            ".empty { text-align: center; color: #6B7280; }"
+            "</style></head><body><div class='page'>"
+            f"<div class='shop-name'>{escape(shop_name.upper())}</div>"
+            "<div class='statement-title'>CUSTOMER ACCOUNT STATEMENT</div>"
+            f"<p class='meta'><b>Customer:</b> {escape(customer_name)}</p>"
+            f"<p class='meta'><b>Phone:</b> {escape(phone)}</p>"
+            f"<p class='meta'><b>Generated:</b> {escape(generated_at)}</p>"
+            "<table class='summary'><tr>"
+            "<td><div class='summary-label'>Total Balance Due</div>"
+            f"<div class='summary-value'>Rs. {balance_due:,.2f}</div></td>"
+            "<td><div class='summary-label'>Total Paid</div>"
+            f"<div class='summary-value'>Rs. {total_paid:,.2f}</div></td>"
+            "</tr></table>"
+            "<table><thead><tr>"
+            "<th>Date</th><th>Description / Details</th>"
+            "<th>Amount / Debit</th><th>Paid / Credit</th><th>Balance</th>"
+            f"</tr></thead><tbody>{''.join(table_rows)}</tbody></table>"
+            "</div></body></html>"
+        )
 
-        self._log(f"✅ {len(payloads)} valid target(s) selected for dispatch.")
-        self._start_dispatch_worker(payloads)
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+        printer.setOutputFileName(file_path)
+        printer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+        printer.setPageMargins(QMarginsF(15, 15, 15, 15), QPageLayout.Unit.Millimeter)
+        document.setPageSize(printer.pageRect(QPrinter.Unit.Point).size())
+        document.print_(printer)
+        if show_success:
+            QMessageBox.information(
+                self,
+                "PDF Saved",
+                f"Customer statement saved to:\n{file_path}",
+            )
+        return file_path
 
-    def _send_direct_message(self):
-        """Send a direct WhatsApp message."""
-        phone = self.direct_phone_input.text().strip()
-        message = self.direct_message_edit.toPlainText().strip()
-
+    def _send_quick_message(self, checked=False):
+        phone = self._format_phone_number(self.quick_phone_input.text())
+        message = self.quick_message_edit.toPlainText().strip()
         if not phone or not message:
-            QMessageBox.warning(self, "Missing Input", "Please enter a phone number and message.")
+            QMessageBox.warning(self, "Missing Details", "Enter a phone number and message before sending.")
             return
 
-        # Single message payload
-        payloads = [{"name": "Recipient", "phone": phone, "message": message}]
-        self._start_dispatch_worker(payloads)
+        self.send_quick_message_btn.setEnabled(False)
 
-    def _send_single_message(self):
-        """Compatibility entry point for the direct-message tab."""
-        self._send_direct_message()
+        def handle_response(payload: dict):
+            self.send_quick_message_btn.setEnabled(True)
+            if payload.get("status") == "success":
+                QMessageBox.information(self, "Message Sent", "WhatsApp message sent successfully.")
+            else:
+                QMessageBox.warning(
+                    self,
+                    "WhatsApp Send Failed",
+                    payload.get("message", "The WhatsApp bridge rejected the message."),
+                )
 
-    def _start_dispatch_worker(self, payloads: list[dict]):
-        """Start the background WhatsApp dispatch worker."""
-        if self.dispatch_worker is not None and self.dispatch_worker.isRunning():
-            QMessageBox.warning(self, "Busy", "A dispatch is already in progress.")
-            return
+        self._start_api_request(
+            "http://127.0.0.1:3000/send-message",
+            "POST",
+            {"number": phone, "message": message},
+            handle_response,
+        )
 
-        self.send_bulk_btn.setEnabled(False)
-        self.send_direct_btn.setEnabled(False)
-        self.progress_bar.setValue(0)
-        self.status_label.setText("Dispatching...")
-        self.log_console.clear()
 
-        self.dispatch_worker = WhatsAppDispatchWorker(payloads)
-        self.dispatch_worker.progress.connect(self._on_dispatch_progress)
-        self.dispatch_worker.log_emitted.connect(self._on_dispatch_log)
-        self.dispatch_worker.dispatch_finished.connect(self._on_dispatch_finished)
-        self.dispatch_worker.finished.connect(self.dispatch_worker.deleteLater)
-        self.dispatch_worker.start()
+if __name__ == "__main__":
+    import sys
 
-    def _on_dispatch_progress(self, current: int, total: int):
-        """Update progress bar."""
-        self.progress_bar.setMaximum(total)
-        self.progress_bar.setValue(current)
-
-    def _on_dispatch_log(self, message: str):
-        """Append log message to console."""
-        self._log(message)
-
-    def _on_dispatch_finished(self, total_sent: int):
-        """Handle dispatch completion."""
-        self.send_bulk_btn.setEnabled(True)
-        self.send_direct_btn.setEnabled(True)
-        self.status_label.setText(f"✅ Completed: {total_sent} message(s) sent")
-        self._log(f"✅ Dispatch Complete: {total_sent} message(s) sent successfully")
-        QMessageBox.information(self, "Success", f"{total_sent} message(s) were sent successfully!")
-        self.dispatch_worker = None
-        self.dispatch_thread = None
-
-    def _log(self, message: str):
-        """Append a timestamped log message to the console."""
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        formatted = f"<span style='color: #00FF00;'>[{timestamp}]</span> {message}"
-        self.log_console.append(formatted)
-
-    def _apply_stylesheet(self):
-        """Apply modern light theme."""
-        self.setStyleSheet("""
-            MessagingWidget {
-                background-color: #F8FAFC;
-                color: #0F172A;
-            }
-            QGroupBox {
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
-                border-radius: 6px;
-                padding: 12px;
-                font-weight: 700;
-            }
-            QLineEdit, QTextEdit {
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 4px;
-                padding: 6px;
-                color: #0F172A;
-            }
-            QLineEdit:focus, QTextEdit:focus {
-                border: 2px solid #06B6D4;
-                background-color: #ECFEFF;
-            }
-        """)
+    app = QApplication(sys.argv)
+    widget = MessagingWidget(db=None)
+    widget.show()
+    sys.exit(app.exec())

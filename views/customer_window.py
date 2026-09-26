@@ -36,8 +36,8 @@ except ImportError:
     )
 
 from utils.pdf_utils import export_html_to_pdf
-from utils.whatsapp_service import send_whatsapp_message
 from database.db_manager import get_shop_metadata
+from views.messaging_widget import ApiRequestThread
 
 
 class CustomerEditDialog(QDialog):
@@ -189,7 +189,7 @@ class CustomerWindow(QWidget):
         customer_header.resizeSection(2, 185)
         customer_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         customer_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        customer_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        customer_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         splitter.addWidget(self.customer_table)
         detail = QFrame(); detail.setObjectName("panel"); detail_layout = QVBoxLayout(detail)
         self.customer_name_label = QLabel("Select a customer account"); self.customer_name_label.setObjectName("section")
@@ -197,15 +197,20 @@ class CustomerWindow(QWidget):
         ledger_actions = QHBoxLayout()
         self.previous_credit_button = QPushButton("Add Previous Udhar"); self.previous_credit_button.clicked.connect(self.add_previous_credit); self.previous_credit_button.setEnabled(False)
         self.receive_payment_button = QPushButton("Receive Payment"); self.receive_payment_button.clicked.connect(self.receive_payment); self.receive_payment_button.setEnabled(False)
-        self.export_pdf_button = QPushButton("Export PDF Statement"); self.export_pdf_button.clicked.connect(self.export_pdf_statement); self.export_pdf_button.setEnabled(False)
-        self.send_reminder_button = QPushButton("Send WhatsApp Reminder"); self.send_reminder_button.clicked.connect(self.send_customer_whatsapp_reminder); self.send_reminder_button.setEnabled(False)
-        self.btn_all_dues = QPushButton("📜 All Customers Dues Statement")
-        self.btn_all_dues.setStyleSheet("background:#166534; border-color:#166534;")
-        self.btn_all_dues.clicked.connect(self._show_all_customers_statement)
+        self.manual_entry_button = QPushButton("Add Manual Entry"); self.manual_entry_button.clicked.connect(self._add_manual_entry); self.manual_entry_button.setEnabled(False)
+        self.send_reminder_button = QPushButton("Send WhatsApp Reminder"); self.send_reminder_button.clicked.connect(self._send_whatsapp_reminder); self.send_reminder_button.setEnabled(False)
         detail_layout.addWidget(self.customer_name_label); detail_layout.addWidget(self.customer_summary_label)
-        ledger_actions.addWidget(self.previous_credit_button); ledger_actions.addWidget(self.receive_payment_button); ledger_actions.addWidget(self.export_pdf_button); ledger_actions.addWidget(self.send_reminder_button); ledger_actions.addWidget(self.btn_all_dues); detail_layout.addLayout(ledger_actions)
+        ledger_actions.addWidget(self.previous_credit_button); ledger_actions.addWidget(self.receive_payment_button); ledger_actions.addWidget(self.manual_entry_button); ledger_actions.addWidget(self.send_reminder_button); detail_layout.addLayout(ledger_actions)
         detail_layout.addWidget(QLabel("TRANSACTION HISTORY"))
-        self.ledger_table = QTableWidget(0, 6); self.ledger_table.setHorizontalHeaderLabels(("Date", "Invoice #", "Total Bill", "Paid Cash", "Remaining Added to Khata", "Running Balance")); self.ledger_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.ledger_table.setShowGrid(True); self.ledger_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.ledger_table = QTableWidget(0, 6); self.ledger_table.setHorizontalHeaderLabels(("Date", "Invoice #", "Total Bill", "Paid Cash", "Remaining Added to Khata", "Running Balance")); self.ledger_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.ledger_table.setShowGrid(True)
+        ledger_header = self.ledger_table.horizontalHeader()
+        ledger_header.setMinimumSectionSize(95)
+        ledger_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        ledger_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        ledger_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        ledger_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        ledger_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        ledger_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         # Allow actions on the ledger table (right-click) such as deleting a transaction
         self.ledger_table.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
         delete_txn_action = QAction("Delete Transaction", self)
@@ -225,32 +230,64 @@ class CustomerWindow(QWidget):
         delete_action.triggered.connect(self.delete_selected_customer)
         self.customer_table.addAction(delete_action)
 
-    def send_customer_whatsapp_reminder(self) -> None:
-        """Send a single WhatsApp reminder for the selected customer's outstanding balance."""
+    @staticmethod
+    def _format_phone_number(number: str | None) -> str:
+        clean_num = str(number or "").strip().replace(" ", "").replace("-", "")
+        if clean_num.startswith("03"):
+            return "92" + clean_num[1:]
+        if clean_num.startswith("+92"):
+            return clean_num[1:]
+        return clean_num
+
+    def _send_whatsapp_reminder(self) -> None:
+        """Send a balance reminder to the selected customer through the local bridge."""
         if self.selected_customer_id is None:
             return
         customer = self.connection.execute("SELECT name, phone FROM customers WHERE id = ?", (self.selected_customer_id,)).fetchone()
         if customer is None:
             return
-        balance = 0.0
         balance_row = self.connection.execute("SELECT COALESCE(SUM(debit - credit), 0) AS balance FROM customer_ledger WHERE customer_id = ?", (self.selected_customer_id,)).fetchone()
-        if balance_row and balance_row["balance"] is not None:
-            balance = float(balance_row["balance"])
+        balance = float(balance_row["balance"] or 0.0) if balance_row else 0.0
         if balance <= 0:
             self.status_label.setText("Selected customer has no outstanding khata balance.")
             return
-        if not customer["phone"]:
+        phone = self._format_phone_number(customer["phone"])
+        if not phone:
             QMessageBox.warning(self, "Phone Missing", "This customer does not have a phone number saved for WhatsApp reminders.")
             return
         shop_name = str(get_shop_metadata().get("shop_name") or "Business Name")
         message = (
-            f"Muhtaram {customer['name']}, {shop_name} ki taraf aap ka baqaya {balance:,.0f} PKR hai. "
-            "Baraye meherbani jald clear karein. Shukriya!"
+            f"Dear {customer['name']},\n\n"
+            f"This is a gentle reminder from {shop_name}.\n"
+            f"Your current outstanding balance is Rs. {balance:,.2f}.\n"
+            "Please arrange to clear these dues at your earliest convenience.\n\n"
+            "Thank you!"
         )
-        if send_whatsapp_message(customer["phone"], message):
-            self.status_label.setText("WhatsApp reminder launched.")
-        else:
-            QMessageBox.warning(self, "WhatsApp Failed", "Could not launch the WhatsApp reminder for this customer.")
+        self.send_reminder_button.setEnabled(False)
+        request_thread = ApiRequestThread(
+            "http://127.0.0.1:3000/send-message",
+            "POST",
+            {"number": phone, "message": message},
+            self,
+        )
+        self._reminder_request_thread = request_thread
+        request_thread.result_ready.connect(self._on_whatsapp_reminder_response)
+        request_thread.finished.connect(request_thread.deleteLater)
+        request_thread.start()
+
+    def _on_whatsapp_reminder_response(self, _request_thread, payload: dict) -> None:
+        self.send_reminder_button.setEnabled(True)
+        self._reminder_request_thread = None
+        if payload.get("status") == "success":
+            self.status_label.setText("WhatsApp reminder sent.")
+            QMessageBox.information(self, "Reminder Sent", "WhatsApp reminder sent successfully.")
+            return
+        self.status_label.setText("WhatsApp reminder failed.")
+        QMessageBox.warning(
+            self,
+            "WhatsApp Failed",
+            payload.get("message", "Could not send the WhatsApp reminder."),
+        )
 
     def _show_all_customers_statement(self) -> None:
         """Show every customer's pending dues and most recent ledger update."""
@@ -365,7 +402,7 @@ class CustomerWindow(QWidget):
             self.ledger_table.setRowCount(0)
             self.previous_credit_button.setEnabled(False)
             self.receive_payment_button.setEnabled(False)
-            self.export_pdf_button.setEnabled(False)
+            self.manual_entry_button.setEnabled(False)
             return
             
         customer_item = self.customer_table.item(selected_indexes[0].row(), 0)
@@ -379,7 +416,7 @@ class CustomerWindow(QWidget):
         self.customer_name_label.setText(customer["name"])
         self.previous_credit_button.setEnabled(True)
         self.receive_payment_button.setEnabled(True)
-        self.export_pdf_button.setEnabled(True)
+        self.manual_entry_button.setEnabled(True)
         self.send_reminder_button.setEnabled(True)
         
         ledger_rows = self.connection.execute("SELECT * FROM customer_ledger WHERE customer_id=? ORDER BY transaction_date,id", (customer_id,)).fetchall()
@@ -412,6 +449,8 @@ class CustomerWindow(QWidget):
                 item = QTableWidgetItem(value)
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, entry["id"])
+                if column == 1 and str(entry["invoice_no"] or "").startswith("M-"):
+                    item.setToolTip(str(entry["description"] or entry["note"] or "Manual ledger entry"))
                 if column == 2:
                     item.setData(Qt.ItemDataRole.UserRole, total_bill)
                 if column == 3:
@@ -523,6 +562,66 @@ class CustomerWindow(QWidget):
                 self.connection.execute("INSERT INTO customer_ledger(customer_id,transaction_date,credit,note) VALUES(?,?,?,?)", (self.selected_customer_id, datetime.now().isoformat(timespec="seconds"), amount.value(), note.text().strip() or "Cash recovery"))
             dialog.accept(); self._refresh_selected_customer()
         buttons.accepted.connect(post_payment); dialog.exec()
+
+    def _add_manual_entry(self) -> None:
+        if self.selected_customer_id is None:
+            QMessageBox.information(self, "No Customer Selected", "Select a customer before adding a manual entry.")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Add Manual Khata Entry")
+        form = QFormLayout(dialog)
+        amount = QDoubleSpinBox()
+        amount.setRange(0.0, 99_999_999.0)
+        amount.setDecimals(2)
+        amount.setPrefix("Rs ")
+        note = QLineEdit()
+        note.setPlaceholderText("Optional, e.g. Took items without bill")
+        form.addRow("Amount:", amount)
+        form.addRow("Note / Description:", note)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        form.addRow(buttons)
+        buttons.rejected.connect(dialog.reject)
+
+        def save_entry() -> None:
+            amount_value = float(amount.value())
+            if amount_value <= 0:
+                QMessageBox.warning(dialog, "Invalid Amount", "Enter an amount greater than zero.")
+                return
+
+            created_at = datetime.now()
+            transaction_date = created_at.isoformat(timespec="seconds")
+            invoice_id = f"M-{created_at:%Y%m%d%H%M%S%f}"
+            note_text = note.text().strip() or "Manual udhar entry"
+            try:
+                with self.connection:
+                    self.connection.execute(
+                        """
+                        INSERT INTO customer_ledger(
+                            customer_id, transaction_date, invoice_no, debit, note, description
+                        ) VALUES(?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            self.selected_customer_id,
+                            transaction_date,
+                            invoice_id,
+                            amount_value,
+                            note_text,
+                            note_text,
+                        ),
+                    )
+            except sqlite3.Error as error:
+                QMessageBox.critical(dialog, "Entry Not Saved", f"Could not save the manual entry.\n{error}")
+                return
+
+            dialog.accept()
+            self._refresh_selected_customer()
+
+        buttons.accepted.connect(save_entry)
+        dialog.exec()
 
     @Slot()
     def delete_selected_ledger_entry(self) -> None:
@@ -647,11 +746,18 @@ class CustomerWindow(QWidget):
         for entry in ledger_rows:
             debit, credit = float(entry["debit"]), float(entry["credit"]); balance += debit - credit
             rows_html += f"<tr><td>{entry['transaction_date'][:19]}</td><td>{entry['invoice_no'] or 'Cash Payment'}</td><td>Rs {debit:,.2f}</td><td>Rs {credit:,.2f}</td><td>Rs {balance:,.2f}</td></tr>"
-        shop_name = str(get_shop_metadata().get('shop_name') or 'Business Name')
+        shop_metadata = get_shop_metadata()
+        shop_name = str(shop_metadata.get('shop_name') or 'Business Name')
+        shop_subtitle = " | ".join(
+            value for value in (
+                str(shop_metadata.get("branch_location") or "").strip(),
+                str(shop_metadata.get("shop_address") or "").strip(),
+            ) if value
+        )
         html = f"""
             <html><body>
             <h1 style='text-align:center;margin-bottom:4px'>{shop_name}</h1>
-            <p class='muted' style='text-align:center;margin:0 0 10px 0'>Retail &amp; Wholesale Stationers | Lalamusa</p>
+            <p class='muted' style='text-align:center;margin:0 0 10px 0'>{shop_subtitle}</p>
             <div class='card'>
                 <table style='font-size:9pt'>
                     <tr><td><b>Customer:</b> {customer['name']}</td><td><b>Prefix:</b> {customer['prefix_code']}</td></tr>
@@ -664,7 +770,12 @@ class CustomerWindow(QWidget):
             </body></html>
         """
         try:
-            export_html_to_pdf(html, file_path, title=f"Khata Statement - {customer['name']}")
+            export_html_to_pdf(
+                html,
+                file_path,
+                title=f"Khata Statement - {customer['name']}",
+                page_size="a5",
+            )
         except Exception as error:
             QMessageBox.critical(self, "PDF Export Failed", f"Could not create the PDF statement.\n{error}"); return
         QMessageBox.information(self, "PDF Statement Created", "The PDF statement was created successfully.")

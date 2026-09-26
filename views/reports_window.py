@@ -18,18 +18,20 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QFont, QPainter, QColor
 from PySide6.QtCore import Qt, QDate
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
-from db_helper import DB_PATH
 
 class ReportsWindow(QWidget):
     """
     A comprehensive module for financial analytics, profit reporting, and database management,
     updated to use the application's live database schema and a consistent theme.
     """
+    DB_PATH = str(DB_PATH)
     DB_FILE = Path(DB_PATH)
     BACKUP_DIR = Path("backups").resolve()
 
-    def __init__(self, parent=None):
+    def __init__(self, db_path=None, parent=None):
         super().__init__(parent)
+        self.db_path = str(db_path) if db_path is not None else str(DB_PATH)
+        self.DB_PATH = self.db_path
         self.BACKUP_DIR.mkdir(exist_ok=True)
         
         self._init_ui()
@@ -266,6 +268,28 @@ class ReportsWindow(QWidget):
         except sqlite3.Error:
             return []
 
+    def _return_table_columns(self, cursor):
+        try:
+            exists = cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sale_returns'"
+            ).fetchone()
+            return self._get_table_columns(cursor, "sale_returns") if exists else []
+        except sqlite3.Error:
+            return []
+
+    def _period_return_total(self, cursor, return_columns, start_date, end_date):
+        if not {"return_amount", "return_date"}.issubset(return_columns):
+            return 0.0
+        cursor.execute(
+            """
+            SELECT COALESCE(SUM(return_amount), 0)
+            FROM sale_returns
+            WHERE DATE(return_date) BETWEEN ? AND ?
+            """,
+            (start_date, end_date),
+        )
+        return float(cursor.fetchone()[0] or 0.0)
+
     def _update_summary_cards(self, start_date, end_date):
         try:
             with sqlite3.connect(self.DB_PATH) as conn:
@@ -275,16 +299,26 @@ class ReportsWindow(QWidget):
                 sales_cols = self._get_table_columns(cursor, sales_table)
                 net_total_col = 'net_total' if 'net_total' in sales_cols else 'amount' if 'amount' in sales_cols else None
                 date_col = 'created_at' if 'created_at' in sales_cols else 'date' if 'date' in sales_cols else None
+                return_columns = self._return_table_columns(cursor)
 
                 sale_items_table = 'sales_invoice_items' if 'sales_invoice_items' in [row[0] for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")] else 'sale_items'
                 sale_items_cols = self._get_table_columns(cursor, sale_items_table)
                 cost_price_col = 'cost_price' if 'cost_price' in sale_items_cols else 'buy_price' if 'buy_price' in sale_items_cols else None
                 sale_id_col = 'sale_id' if 'sale_id' in sale_items_cols else 'invoice_id' if 'invoice_id' in sale_items_cols else None
+                can_join_return_cost = (
+                    sales_table == "sales"
+                    and sale_items_table == "sale_items"
+                    and "id" in sale_items_cols
+                    and {"sale_item_id", "return_quantity", "return_date"}.issubset(return_columns)
+                )
 
                 total_revenue = 0.0
                 if net_total_col and date_col:
                     cursor.execute(f"SELECT COALESCE(SUM({net_total_col}), 0) FROM {sales_table} WHERE DATE({date_col}) BETWEEN ? AND ?", (start_date, end_date))
-                    total_revenue = float(cursor.fetchone()[0] or 0)
+                    gross_revenue = float(cursor.fetchone()[0] or 0)
+                    total_revenue = gross_revenue - self._period_return_total(
+                        cursor, return_columns, start_date, end_date
+                    )
 
                 cogs = 0.0
                 if cost_price_col and sale_id_col and 'quantity' in sale_items_cols:
@@ -296,6 +330,14 @@ class ReportsWindow(QWidget):
                             WHERE DATE(s.{date_col}) BETWEEN ? AND ?
                         """, (start_date, end_date))
                         cogs = float(cursor.fetchone()[0] or 0)
+                        if can_join_return_cost and cost_price_col:
+                            cursor.execute(f"""
+                                SELECT COALESCE(SUM(sr.return_quantity * si.{cost_price_col}), 0)
+                                FROM sale_returns sr
+                                JOIN sale_items si ON si.id = sr.sale_item_id
+                                WHERE DATE(sr.return_date) BETWEEN ? AND ?
+                            """, (start_date, end_date))
+                            cogs -= float(cursor.fetchone()[0] or 0)
                     except Exception:
                         cogs = 0.0
 
@@ -352,24 +394,61 @@ class ReportsWindow(QWidget):
                 sales_cols = self._get_table_columns(cursor, sales_table)
                 net_total_col = 'net_total' if 'net_total' in sales_cols else 'amount' if 'amount' in sales_cols else None
                 date_col = 'created_at' if 'created_at' in sales_cols else 'date' if 'date' in sales_cols else None
+                return_columns = self._return_table_columns(cursor)
 
                 sale_items_table = 'sales_invoice_items' if 'sales_invoice_items' in [row[0] for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")] else 'sale_items'
                 sale_items_cols = self._get_table_columns(cursor, sale_items_table)
                 sale_id_col = 'sale_id' if 'sale_id' in sale_items_cols else 'invoice_id' if 'invoice_id' in sale_items_cols else None
+                can_join_return_items = (
+                    sales_table == "sales"
+                    and sale_items_table == "sale_items"
+                    and {"id", "item_name", "quantity", "total"}.issubset(sale_items_cols)
+                    and {"sale_item_id", "return_quantity", "return_amount", "return_date"}.issubset(return_columns)
+                )
 
                 total_period_revenue = 1.0
                 if net_total_col and date_col:
                     cursor.execute(f"SELECT COALESCE(SUM({net_total_col}), 0) FROM {sales_table} WHERE DATE({date_col}) BETWEEN ? AND ?", (start_date, end_date))
-                    total_period_revenue = float(cursor.fetchone()[0] or 0) or 1.0
+                    period_sales = float(cursor.fetchone()[0] or 0)
+                    period_net_revenue = period_sales - self._period_return_total(
+                        cursor, return_columns, start_date, end_date
+                    )
+                    total_period_revenue = period_net_revenue if period_net_revenue > 0 else 0.0
 
                 if sale_id_col and date_col and 'quantity' in sale_items_cols and 'total' in sale_items_cols:
-                    cursor.execute(f"""
-                        SELECT si.item_name, SUM(si.quantity) as qty, SUM(si.total) as rev
-                        FROM {sale_items_table} si
-                        JOIN {sales_table} s ON si.{sale_id_col} = s.id
-                        WHERE DATE(s.{date_col}) BETWEEN ? AND ?
-                        GROUP BY si.item_name ORDER BY rev DESC LIMIT 10
-                    """, (start_date, end_date))
+                    if can_join_return_items:
+                        cursor.execute(f"""
+                            WITH item_activity AS (
+                                SELECT si.item_name AS item_name,
+                                       SUM(si.quantity) AS qty,
+                                       SUM(si.total) AS rev
+                                FROM {sale_items_table} si
+                                JOIN {sales_table} s ON si.{sale_id_col} = s.id
+                                WHERE DATE(s.{date_col}) BETWEEN ? AND ?
+                                GROUP BY si.item_name
+                                UNION ALL
+                                SELECT si.item_name AS item_name,
+                                       -SUM(sr.return_quantity) AS qty,
+                                       -SUM(sr.return_amount) AS rev
+                                FROM sale_returns sr
+                                JOIN sale_items si ON si.id = sr.sale_item_id
+                                WHERE DATE(sr.return_date) BETWEEN ? AND ?
+                                GROUP BY si.item_name
+                            )
+                            SELECT item_name, SUM(qty) AS qty, SUM(rev) AS rev
+                            FROM item_activity
+                            GROUP BY item_name
+                            ORDER BY rev DESC
+                            LIMIT 10
+                        """, (start_date, end_date, start_date, end_date))
+                    else:
+                        cursor.execute(f"""
+                            SELECT si.item_name, SUM(si.quantity) as qty, SUM(si.total) as rev
+                            FROM {sale_items_table} si
+                            JOIN {sales_table} s ON si.{sale_id_col} = s.id
+                            WHERE DATE(s.{date_col}) BETWEEN ? AND ?
+                            GROUP BY si.item_name ORDER BY rev DESC LIMIT 10
+                        """, (start_date, end_date))
                     top_items = cursor.fetchall()
                 else:
                     top_items = []
@@ -378,7 +457,11 @@ class ReportsWindow(QWidget):
                 for row, item_data in enumerate(top_items):
                     self.top_items_table.insertRow(row)
                     name, qty, revenue = item_data
-                    contribution = (float(revenue or 0) / total_period_revenue) * 100 if total_period_revenue else 0.0
+                    contribution = (
+                        (float(revenue or 0) / total_period_revenue) * 100
+                        if total_period_revenue > 0
+                        else 0.0
+                    )
                     self.top_items_table.setItem(row, 0, QTableWidgetItem(name or "N/A"))
                     self.top_items_table.setItem(row, 1, QTableWidgetItem(f"{qty:,}"))
                     self.top_items_table.setItem(row, 2, QTableWidgetItem(f"Rs. {float(revenue or 0):,.2f}"))

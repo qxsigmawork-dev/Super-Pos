@@ -10,6 +10,7 @@ from services.calculator import calculate_cart_payload
 
 from utils.db_path_resolver import get_resource_path
 from utils.payment_breakdown import resolve_payment_breakdown
+from db_helper import DB_PATH
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QIcon, QTextDocument, QColor
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
@@ -162,10 +163,16 @@ class ReturnsHistoryWindow(QWidget):
         left_frame = QFrame(); left_frame.setObjectName("mainPanel"); left_layout = QVBoxLayout(left_frame); left_layout.setSpacing(12)
         search_panel = QFrame(); search_panel.setObjectName("mainPanel")
         search_layout = QHBoxLayout(search_panel); search_layout.setSpacing(8)
-        self.invoice_id_input = QLineEdit(); self.invoice_id_input.setPlaceholderText("Invoice ID or part (e.g., SS-000001)")
-        self.customer_input = QLineEdit(); self.customer_input.setPlaceholderText("Customer name or phone")
-        search_button = QPushButton("Search"); search_button.clicked.connect(self.search_invoice)
-        search_layout.addWidget(self.invoice_id_input); search_layout.addWidget(self.customer_input); search_layout.addWidget(search_button)
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search by Customer Name or Invoice Number...")
+        self.search_input.returnPressed.connect(self.search_invoice)
+        # Keep references for backwards compatibility
+        self.invoice_id_input = self.search_input
+        self.customer_input = self.search_input
+        search_button = QPushButton("Search")
+        search_button.clicked.connect(self.search_invoice)
+        search_layout.addWidget(self.search_input)
+        search_layout.addWidget(search_button)
 
         self.customer_summary_widget = QFrame(); self.customer_summary_widget.setObjectName("mainPanel")
         cs_layout = QVBoxLayout(self.customer_summary_widget)
@@ -544,8 +551,41 @@ class ReturnsHistoryWindow(QWidget):
                 'is_reprint': True,
             }
 
-            from views.a5_invoice_printer import print_a5_invoice
-            success, msg = print_a5_invoice(sale_data)
+            format_dialog = QMessageBox(self)
+            format_dialog.setWindowTitle("Select Print Format")
+            format_dialog.setText("Which layout do you want to use for this reprint?")
+            a5_button = format_dialog.addButton("A5 Invoice", QMessageBox.ButtonRole.ActionRole)
+            thermal_button = format_dialog.addButton("Thermal Receipt", QMessageBox.ButtonRole.ActionRole)
+            format_dialog.addButton(QMessageBox.StandardButton.Cancel)
+            format_dialog.exec()
+
+            selected_button = format_dialog.clickedButton()
+            if selected_button is a5_button:
+                from views.a5_invoice_printer import print_a5_invoice
+
+                success, msg = print_a5_invoice(sale_data)
+            elif selected_button is thermal_button:
+                from views.thermal_printer import _resolve_printer_name, print_thermal_receipt
+
+                thermal_printer_name = str(
+                    self.db.get_setting("thermal_printer_name", "")
+                    or self.db.get_setting("thermal_printer", "")
+                    or _resolve_printer_name("thermal")
+                ).strip()
+                thermal_sale_data = {
+                    **sale_data,
+                    "customer": sale_data["customer_name"],
+                    "date": f"{sale_data['invoice_date']} {sale_data['invoice_time']}".strip(),
+                    "gross": sale_data["gross_total"],
+                    "discount": sale_data["cart_discount"],
+                    "net": sale_data["net_total"],
+                }
+                success, msg = print_thermal_receipt(
+                    thermal_sale_data,
+                    printer_name=thermal_printer_name,
+                )
+            else:
+                return
             if success:
                 QMessageBox.information(self, "Print", msg)
             else:
@@ -1053,30 +1093,43 @@ class ReturnsHistoryWindow(QWidget):
             self.invoice_results_table.setCellWidget(row, 6, self._invoice_action_widget(int(invoice['id'])))
 
     def search_invoice(self):
-        """Fetches invoice details from the database based on search criteria."""
-        invoice_id_crit = self.invoice_id_input.text().strip()
-        customer_crit = self.customer_input.text().strip()
+        """Fetches invoice details from the database based on search criteria (Customer Name or Invoice Number)."""
+        search_term = ""
+        if hasattr(self, "search_input") and self.search_input is not None:
+            search_term = self.search_input.text().strip()
 
-        if not invoice_id_crit and not customer_crit:
-            QMessageBox.warning(self, "Search Error", "Please enter an Invoice ID or a Customer Name to search.")
+        invoice_id_crit = self.invoice_id_input.text().strip() if hasattr(self, "invoice_id_input") else ""
+        customer_crit = self.customer_input.text().strip() if hasattr(self, "customer_input") else ""
+
+        # Determine effective search term
+        term = search_term or invoice_id_crit or customer_crit
+        if not term:
+            QMessageBox.warning(self, "Search Error", "Please enter a Customer Name or an Invoice Number to search.")
             return
 
-        query = "SELECT id, customer_id, invoice_no, customer_name, cashier_username, COALESCE(total_amount, net_total, grand_total, amount, 0) AS total_amount, paid_amount, created_at, is_khata FROM sales WHERE "
-        params = []
-        conditions = []
-        if invoice_id_crit:
-            conditions.append("invoice_no LIKE ?")
-            params.append(f"%{invoice_id_crit}%")
-        if customer_crit:
-            conditions.append("LOWER(customer_name) LIKE ?")
-            params.append(f"%{customer_crit.lower()}%")
+        # Dynamically determine the total column present in sales table
+        try:
+            cols = {r[1] for r in self.connection.execute("PRAGMA table_info(sales)").fetchall()}
+            total_col = "net_total" if "net_total" in cols else ("total_amount" if "total_amount" in cols else "0")
+        except sqlite3.Error:
+            total_col = "net_total"
 
-        query += " AND ".join(conditions)
+        query = (
+            f"SELECT id, customer_id, invoice_no, customer_name, cashier_username, "
+            f"COALESCE({total_col}, 0) AS total_amount, "
+            f"COALESCE({total_col}, 0) AS net_total, "
+            f"paid_amount, created_at, is_khata "
+            f"FROM sales WHERE "
+        )
+
+        # Match either exact/partial invoice_no OR customer_name
+        query += "(invoice_no LIKE ? OR LOWER(customer_name) LIKE ?) ORDER BY id DESC"
+        params = [f"%{term}%", f"%{term.lower()}%"]
 
         try:
             results = self.connection.execute(query, params).fetchall()
             if not results:
-                QMessageBox.information(self, "Not Found", "No invoices found matching your criteria.")
+                QMessageBox.information(self, "Not Found", f"No invoices found for '{term}'.")
                 self.invoice_results_table.setVisible(False)
                 self.customer_summary_widget.setVisible(False)
                 self.preview_items_table.setRowCount(0)
@@ -1089,20 +1142,16 @@ class ReturnsHistoryWindow(QWidget):
             if len(invoice_rows) == 1:
                 self.invoice_results_table.selectRow(0)
             else:
-                # If the user searched by customer name, show aggregated customer summary
-                if customer_crit and invoice_rows:
-                    try:
-                        first = invoice_rows[0]
-                        cust_id = first.get('customer_id')
-                        if cust_id:
-                            self._populate_customer_summary(cust_id)
-                        else:
-                            self.customer_summary_widget.setVisible(False)
-                    except sqlite3.Error:
+                # If multiple invoices found for a customer, show the customer summary
+                try:
+                    # Find first customer_id that is valid
+                    cust_id = next((r.get('customer_id') for r in invoice_rows if r.get('customer_id')), None)
+                    if cust_id:
+                        self._populate_customer_summary(cust_id)
+                    else:
                         self.customer_summary_widget.setVisible(False)
-                else:
+                except sqlite3.Error:
                     self.customer_summary_widget.setVisible(False)
-                    self.preview_items_table.setRowCount(0)
         except sqlite3.Error as e:
             QMessageBox.critical(self, "Database Error", f"Failed to search invoices: {e}")
 
@@ -1112,9 +1161,15 @@ class ReturnsHistoryWindow(QWidget):
         invoice_count = 0
         khata_balance = 0.0
 
+        try:
+            cols = {r[1] for r in self.connection.execute("PRAGMA table_info(sales)").fetchall()}
+            total_col = "net_total" if "net_total" in cols else ("total_amount" if "total_amount" in cols else "0")
+        except sqlite3.Error:
+            total_col = "net_total"
+
         cur = self.connection.cursor()
         try:
-            row = cur.execute("SELECT COALESCE(SUM(COALESCE(total_amount, net_total, grand_total, amount, 0)),0) as total, COUNT(*) as cnt FROM sales WHERE customer_id=?", (customer_id,)).fetchone()
+            row = cur.execute(f"SELECT COALESCE(SUM({total_col}), 0) as total, COUNT(*) as cnt FROM sales WHERE customer_id=?", (customer_id,)).fetchone()
             if row:
                 try:
                     total_purchase = float(row['total'] or 0)

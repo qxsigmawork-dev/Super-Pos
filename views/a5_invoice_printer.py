@@ -8,6 +8,7 @@ from typing import Any
 
 from utils.db_path_resolver import get_resource_path
 from utils.payment_breakdown import resolve_payment_breakdown
+from database.db_manager import get_shop_metadata
 
 try:
     from PySide6.QtCore import QMarginsF, QSizeF, Qt
@@ -46,11 +47,12 @@ def _safe_shop_info_a5(invoice_data: dict[str, Any]) -> dict[str, str]:
     shop_info = invoice_data.get("shop_info") or {}
     if not isinstance(shop_info, dict):
         shop_info = {}
+    metadata = get_shop_metadata()
     return {
-        "shop_name": str(shop_info.get("shop_name") or shop_info.get("brand_name") or shop_info.get("business_name") or "SUPER STATIONERS & SPORTS"),
-        "branch_location": str(shop_info.get("branch_location") or ""),
-        "shop_address": str(shop_info.get("shop_address") or shop_info.get("address") or "Urdu Bazar, Lalamusa"),
-        "shop_phone": str(shop_info.get("shop_phone") or shop_info.get("phone") or shop_info.get("contact") or "0321-6203640"),
+        "shop_name": str(shop_info.get("shop_name") or shop_info.get("brand_name") or shop_info.get("business_name") or metadata.get("shop_name") or "Business Name"),
+        "branch_location": str(shop_info.get("branch_location") or metadata.get("branch_location") or ""),
+        "shop_address": str(shop_info.get("shop_address") or shop_info.get("address") or metadata.get("shop_address") or ""),
+        "shop_phone": str(shop_info.get("shop_phone") or shop_info.get("phone") or shop_info.get("contact") or metadata.get("shop_phone") or ""),
         "email": str(shop_info.get("email") or shop_info.get("business_email") or ""),
         "bank_name": str(shop_info.get("bank_name") or ""),
         "account_title": str(shop_info.get("account_title") or ""),
@@ -221,7 +223,7 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
     # Use dynamic shop metadata from sale_data['shop_info'] (populated by
     # SalesWindow._load_shop_info()) with safe empty-string fallbacks.
     _shop = _safe_shop_info_a5(invoice_data)
-    shop_name = _shop["shop_name"] or str(invoice_data.get("shop_name") or "SUPER STATIONERS & SPORTS")
+    shop_name = _shop["shop_name"] or str(invoice_data.get("shop_name") or "Business Name")
     tagline = _shop["branch_location"] or str(invoice_data.get("tagline") or "")
     shop_address = _shop["shop_address"]
     shop_contact = _shop["shop_phone"]
@@ -475,17 +477,26 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
         </table>
 
         <div style="width:30px; height:12px; background:{ACCENT_COLOR}; margin-top:10px;"></div>
+        <div style="text-align: center; font-size: 12px; color: #555; margin-top: 20px; padding-top: 10px; border-top: 1px solid #ddd; font-weight: bold; letter-spacing: 1px;">POWERED BY ITALO DIGITAL</div>
     </body>
     </html>
     """
 
     resolved_printer_name = (printer_name or "").strip() or _resolve_configured_printer_name("a5")
-    printer = QPrinter(QPrinter.PrinterMode.ScreenResolution)
     available_printers = [name for name in QPrinterInfo.availablePrinterNames() if name]
-    if resolved_printer_name and resolved_printer_name in available_printers:
-        printer.setPrinterName(resolved_printer_name)
-    elif available_printers:
-        printer.setPrinterName(available_printers[0])
+    selected_printer = next(
+        (name for name in available_printers if name.casefold() == resolved_printer_name.casefold()),
+        None,
+    )
+    if not selected_printer:
+        return False, f"Configured A5 printer '{resolved_printer_name or 'not set'}' is not available."
+
+    thermal_printer_name = _resolve_configured_printer_name("thermal")
+    if thermal_printer_name and selected_printer.casefold() == thermal_printer_name.casefold():
+        return False, "A5 invoice printing is blocked because the configured A5 printer matches the thermal printer."
+
+    printer = QPrinter(QPrinter.PrinterMode.ScreenResolution)
+    printer.setPrinterName(selected_printer)
 
     printer.setOutputFormat(QPrinter.NativeFormat)
     printer.setPageSize(QPageSize(QPageSize.PageSizeId.A5))
