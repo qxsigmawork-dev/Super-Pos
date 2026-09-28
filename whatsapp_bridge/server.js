@@ -6,7 +6,7 @@ const pino = require('pino');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-const AUTH_DIRECTORY = path.join(__dirname, 'auth_info_baileys');
+const AUTH_DIRECTORY = process.env.WHATSAPP_AUTH_DIR || path.join(__dirname, 'auth_info_baileys');
 const logger = pino({ level: 'silent' });
 
 app.use(cors());

@@ -17,8 +17,8 @@ from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame,
     QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
-    QWidget
+    QMessageBox, QPushButton, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget
 )
 
 # Define Asset Path
@@ -225,6 +225,9 @@ class ReturnsHistoryWindow(QWidget):
         return_search_layout.addWidget(self.invoice_id_return_input); return_search_layout.addWidget(return_search_button)
 
         self.return_items_table = QTableWidget()
+        self.return_items_table.verticalHeader().setMinimumSectionSize(50)
+        self.return_items_table.verticalHeader().setDefaultSectionSize(50)
+        self.return_items_table.setStyleSheet("QTableView::item { padding: 0px; margin: 0px; }")
         return_columns = ["Item Name", "Barcode", "Unit Price", "Purchased Qty", "Returned Qty", "Return Qty", "Return Amount"]
         self.return_items_table.setColumnCount(len(return_columns)); self.return_items_table.setHorizontalHeaderLabels(return_columns)
         self.return_items_table.setShowGrid(True)
@@ -244,7 +247,7 @@ class ReturnsHistoryWindow(QWidget):
             "Invoice #", "Date & Time", "Customer Name", "Total Amount",
             "Paid Cash", "Payment Status", "Action"
         ])
-        self.recent_sales_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._configure_invoice_action_column(self.recent_sales_table)
         self.recent_sales_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.recent_sales_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.recent_sales_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -410,15 +413,43 @@ class ReturnsHistoryWindow(QWidget):
         if self.invoice_id_input.text().strip() or self.customer_input.text().strip():
             self.search_invoice()
 
+    @staticmethod
+    def _configure_invoice_action_column(table: QTableWidget) -> None:
+        table.verticalHeader().setMinimumSectionSize(50)
+        table.verticalHeader().setDefaultSectionSize(50)
+        table.setStyleSheet("QTableView::item { padding: 0px; margin: 0px; }")
+        header = table.horizontalHeader()
+        action_col_index = next(
+            (
+                column
+                for column in range(table.columnCount())
+                if table.horizontalHeaderItem(column)
+                and table.horizontalHeaderItem(column).text().strip().casefold() == "action"
+            ),
+            None,
+        )
+        if action_col_index is None:
+            return
+
+        for column in range(table.columnCount()):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(action_col_index, QHeaderView.ResizeMode.Fixed)
+        table.setColumnWidth(action_col_index, 200)
+
     def _invoice_action_widget(self, sale_id: int) -> QWidget:
         container = QWidget()
+        container.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
         layout = QHBoxLayout(container)
-        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
 
         view_button = QPushButton("View/Print")
+        view_button.setMinimumWidth(75)
+        view_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
         view_button.clicked.connect(lambda checked=False, selected_id=sale_id: self._open_recent_sale_dialog(selected_id))
         edit_button = QPushButton("✏️ Edit Invoice")
+        edit_button.setMinimumWidth(100)
+        edit_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
         edit_button.clicked.connect(lambda checked=False, selected_id=sale_id: self._open_edit_invoice_dialog(selected_id))
 
         layout.addWidget(view_button)
@@ -1061,6 +1092,7 @@ class ReturnsHistoryWindow(QWidget):
         self.invoice_results_table.setHorizontalHeaderLabels([
             "Invoice Number", "Date & Time", "Customer", "Total Amount", "Paid Amount", "Status", "Action"
         ])
+        self._configure_invoice_action_column(self.invoice_results_table)
         self.invoice_results_table.setRowCount(0)
         for invoice in invoice_rows:
             grand_total = float(invoice.get('grand_total') or invoice.get('net_total') or 0.0)
@@ -1229,6 +1261,7 @@ class ReturnsHistoryWindow(QWidget):
 
             # Return Qty input
             return_qty_widget = QSpinBox()
+            return_qty_widget.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
             return_qty_widget.setRange(0, max(1, int(float(item['quantity']) * 100)))
             return_qty_widget.setValue(0)
             return_qty_widget.setSuffix("")

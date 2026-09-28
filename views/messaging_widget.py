@@ -320,6 +320,39 @@ class MessagingWidget(QWidget):
             return clean_num[1:]
         return clean_num
 
+    def send_assistant_message(self, contact_name: str, message_body: str) -> tuple[bool, str]:
+        """Fill and submit a quick message for one uniquely matched customer."""
+        target = str(contact_name or "").strip().casefold()
+        message = str(message_body or "").strip()
+        if not target or not message:
+            return False, "A contact and message are required."
+
+        exact_matches = [
+            customer for customer in self.customer_rows
+            if str(customer.get("name") or "").strip().casefold() == target
+        ]
+        matches = exact_matches or [
+            customer for customer in self.customer_rows
+            if target in str(customer.get("name") or "").strip().casefold()
+        ]
+        if not matches:
+            return False, f"No messaging contact named '{contact_name}' was found."
+        if len(matches) != 1:
+            return False, f"More than one contact matches '{contact_name}'. Please specify the full name."
+
+        customer_name = str(matches[0].get("name") or contact_name)
+        phone = self._format_phone_number(matches[0].get("phone"))
+        if not phone:
+            return False, f"{customer_name} does not have a valid phone number."
+        if not self.send_quick_message_btn.isEnabled():
+            return False, "A message is already being sent. Please wait."
+
+        self.tabs.setCurrentWidget(self.quick_tab)
+        self.quick_phone_input.setText(phone)
+        self.quick_message_edit.setPlainText(message)
+        self.send_quick_message_btn.click()
+        return True, ""
+
     def showEvent(self, event):
         super().showEvent(event)
         self.customer_list.clear()
@@ -566,16 +599,19 @@ class MessagingWidget(QWidget):
         phone_label = QLabel("Phone Number")
         phone_label.setStyleSheet("font-size: 12px; font-weight: 700; color: #334155;")
         self.quick_phone_input = QLineEdit()
+        self.quick_phone_input.setObjectName("Quick_Message_Contact")
         self.quick_phone_input.setPlaceholderText("+92...")
         self.quick_phone_input.setMinimumHeight(42)
 
         message_label = QLabel("Message Content")
         message_label.setStyleSheet("font-size: 12px; font-weight: 700; color: #334155;")
         self.quick_message_edit = QTextEdit()
+        self.quick_message_edit.setObjectName("Quick_Message_Body")
         self.quick_message_edit.setPlaceholderText("Write your message here...")
         self.quick_message_edit.setMinimumHeight(180)
 
         self.send_quick_message_btn = QPushButton("Send Message via WhatsApp")
+        self.send_quick_message_btn.setObjectName("Send_Quick_Message")
         self.send_quick_message_btn.setStyleSheet(
             "background-color: #2563EB; color: white; min-height: 48px;"
         )

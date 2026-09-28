@@ -48,6 +48,16 @@ class LedgerDialog(QDialog):
         layout.addWidget(self.tab_widget)
         self.setLayout(layout)
 
+    def apply_assistant_action(self, action: dict) -> None:
+        if action.get("action") != "search_customer":
+            return
+        target = str(action.get("target", "") or "").strip()
+        if not target:
+            return
+        self.tab_widget.setCurrentWidget(self.customer_ledger)
+        self.customer_ledger.search_input.setText(target)
+        self.customer_ledger.search_input.setFocus()
+
     def closeEvent(self, event):
         """Close both embedded windows when the dialog closes."""
         if hasattr(self, "customer_ledger") and self.customer_ledger:

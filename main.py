@@ -26,24 +26,29 @@ from views.main_window import MainWindow
 from views.activation_window import ActivationWindow, is_activated
 from views.setup_admin_window import SetupAdminWindow, has_registered_users
 from utils.auto_select_inputs import install_numeric_input_auto_select
-from utils.db_path_resolver import get_resource_path
 from utils.theme_manager import ThemeManager
 from PySide6.QtGui import QIcon
 from database.db_manager import DatabaseManager
 from db_helper import DB_PATH
+from utils.floating_avatar import AssistantSpeechThread
 
 bridge_process = None
 
 
-def _whatsapp_bridge_directory() -> str:
-    """Find whatsapp_bridge beside the app executable or source entry point."""
-    if getattr(sys, "frozen", False):
-        roots = [os.path.dirname(os.path.abspath(sys.executable))]
-        bundled_root = getattr(sys, "_MEIPASS", None)
-        if bundled_root:
-            roots.append(bundled_root)
+def get_resource_path(relative_path: str) -> str:
+    """Resolve bundled resources in PyInstaller builds and source runs."""
+    if hasattr(sys, "_MEIPASS"):
+        base_path = sys._MEIPASS
     else:
-        roots = [os.path.dirname(os.path.abspath(__file__))]
+        base_path = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base_path, relative_path)
+
+
+def _whatsapp_bridge_directory() -> str:
+    """Find the bundled bridge beside the source entry point or executable."""
+    roots = [os.path.dirname(os.path.abspath(__file__))]
+    if getattr(sys, "frozen", False):
+        roots = [get_resource_path(""), os.path.dirname(os.path.abspath(sys.executable))]
 
     for root in roots:
         candidate = os.path.join(root, "whatsapp_bridge")
@@ -64,11 +69,25 @@ def start_whatsapp_bridge() -> None:
         print(f"WhatsApp bridge not started: server.js not found at {server_file}")
         return
 
+    bundled_node = get_resource_path(os.path.join("node_runtime", "node.exe"))
+    node_executable = bundled_node if os.path.isfile(bundled_node) else shutil.which("node")
+    if not node_executable:
+        print("WhatsApp bridge not started: Node.js runtime was not found.")
+        return
+
+    environment = os.environ.copy()
+    if getattr(sys, "frozen", False):
+        app_data = os.environ.get("APPDATA") or os.path.expanduser("~")
+        auth_directory = os.path.join(app_data, "SuperPOS", "whatsapp_auth")
+        os.makedirs(auth_directory, exist_ok=True)
+        environment["WHATSAPP_AUTH_DIR"] = auth_directory
+
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
         bridge_process = subprocess.Popen(
-            ["node", "server.js"],
+            [node_executable, "server.js"],
             cwd=bridge_directory,
+            env=environment,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -196,6 +215,7 @@ class AppController(QObject):
         self.setup_admin_window = None
         self.login_window = None
         self.main_window = None
+        self.greeting_speech_thread = None
         self.app.setQuitOnLastWindowClosed(False)
 
     def run(self):
@@ -275,6 +295,19 @@ class AppController(QObject):
             self.main_window.setWindowIcon(QIcon(get_icon_path("assets/app_logo.ico")))
         self.main_window.logout_requested.connect(self.show_login_window)
         self.main_window.showFullScreen()
+        self.greeting_speech_thread = AssistantSpeechThread(
+            "Welcome to SuperPOS.",
+            self,
+        )
+        self.greeting_speech_thread.finished.connect(
+            lambda worker=self.greeting_speech_thread: self._greeting_speech_finished(worker)
+        )
+        self.greeting_speech_thread.start()
+
+    def _greeting_speech_finished(self, worker: AssistantSpeechThread) -> None:
+        if self.greeting_speech_thread is worker:
+            self.greeting_speech_thread = None
+        worker.deleteLater()
     
     def on_login_window_closed(self):
         # This slot is connected only when the login window is shown.

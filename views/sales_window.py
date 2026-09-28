@@ -10,6 +10,7 @@ sale at the till.
 """
 from __future__ import annotations
 
+import difflib
 import html
 import json
 import os
@@ -47,7 +48,7 @@ from utils.payment_breakdown import resolve_payment_breakdown
 from utils.printer import SuperPOSPrinter
 from utils.smart_search import SmartSearchEngine
 from utils.invoice_snapshot import create_invoice_snapshot, get_invoice_snapshot_for_reprint
-from services.whatsapp_service import WhatsAppDispatchWorker, format_pakistan_phone
+from services.whatsapp_service import MessageQueueManager, format_pakistan_phone
 from services.voice_service import VoiceCommandThread
 from sound_service import play_sale_complete_sound
 from database.db_manager import DatabaseManager, get_shop_metadata
@@ -56,6 +57,22 @@ from services.calculator import calculate_cart_payload
 
 WALK_IN_ID = 0
 HEADERS = ("Barcode", "Item Name", "Unit Price", "Quantity", "Discount %", "Total")
+
+
+def get_closest_match(spoken_name: str, actual_names_list: list[str]) -> str | None:
+    """Return the closest case-insensitive customer-name match at 50% similarity."""
+    names_by_normalized = {
+        str(name).strip().casefold(): str(name).strip()
+        for name in actual_names_list
+        if str(name).strip()
+    }
+    matches = difflib.get_close_matches(
+        str(spoken_name or "").strip().casefold(),
+        list(names_by_normalized),
+        n=1,
+        cutoff=0.5,
+    )
+    return names_by_normalized[matches[0]] if matches else None
 
 
 def _format_whatsapp_phone_number(phone: Any) -> str | None:
@@ -294,6 +311,7 @@ class SalesWindow(QWidget):
         self.connection.create_function("ACRONYM", 1, lambda s: "" if s is None else "".join(w[0].lower() for w in str(s).split() if w))
         self.db_manager = DatabaseManager(self.connection)
         self.db = self.db_manager
+        self.whatsapp_message_queue = MessageQueueManager(self)
         self.db_manager.ensure_customer_balance_columns()
         threading.Thread(target=self.db_manager.get_voice_catalog_context, daemon=True).start()
         self._editing_cart = False
@@ -312,6 +330,27 @@ class SalesWindow(QWidget):
         self.load_customers()
         self._apply_default_bill_state()
         self.barcode_input.setFocus()
+
+    def apply_assistant_action(self, action: dict) -> None:
+        """Select a Khata customer requested by the voice assistant."""
+        target_customer = str(action.get("target_customer", "") or "").strip()
+        if not target_customer:
+            return
+
+        self.customer_type_combo.setCurrentIndex(1)
+        display_names = [
+            self.khata_customer_combo.itemText(index)
+            for index in range(self.khata_customer_combo.count())
+        ]
+        customer_names = [display_name.split(" | ", 1)[0].strip() for display_name in display_names]
+        matched_name = get_closest_match(target_customer, customer_names)
+        if matched_name is None:
+            self.khata_customer_combo.setFocus()
+            return
+
+        matched_index = customer_names.index(matched_name)
+        self.khata_customer_combo.setCurrentIndex(matched_index)
+        self.khata_customer_combo.setFocus()
 
     # ==================== HOLD BILL / PARK SALE FUNCTIONALITY ====================
     
@@ -1712,6 +1751,7 @@ class SalesWindow(QWidget):
         timestamp: str | None = None,
         is_account_holder: bool = False,
         items_summary: str = "",
+        pdf_path: str | Path | None = None,
     ) -> bool:
         """Queue an invoice WhatsApp message after printing, without blocking the sales flow."""
         display_name = (customer_name or "Customer").strip() or "Customer"
@@ -1734,12 +1774,8 @@ class SalesWindow(QWidget):
             items_summary=items_summary,
         )
 
-        payload = [{"name": display_name, "phone": formatted_phone, "message": message}]
         try:
-            worker = WhatsAppDispatchWorker(payload, delay_seconds=2.0)
-            worker.finished.connect(worker.deleteLater)
-            worker.start()
-            return True
+            return self.whatsapp_message_queue.enqueue(formatted_phone, message, pdf_path)
         except Exception:
             return False
 
@@ -1786,23 +1822,7 @@ class SalesWindow(QWidget):
             message_lines.append(f"💵 Amount Paid: Rs. {float(paid_amount):,.2f}")
         message = "\n".join(message_lines)
 
-        def send_message() -> None:
-            try:
-                import requests
-
-                response = requests.post(
-                    "http://127.0.0.1:3000/send-message",
-                    json={"number": formatted_phone, "message": message},
-                    timeout=10,
-                )
-                response.raise_for_status()
-                result = response.json()
-                if result.get("status") != "success":
-                    raise RuntimeError(result.get("message", "WhatsApp bridge rejected the message."))
-            except Exception as error:
-                print(f"Checkout WhatsApp message failed: {error}")
-
-        threading.Thread(target=send_message, name="whatsapp-checkout-message", daemon=True).start()
+        self.whatsapp_message_queue.enqueue(formatted_phone, message)
 
     @staticmethod
     def _format_phone_number(number: str | None) -> str:

@@ -51,6 +51,18 @@ class InventoryWindow(QWidget):
         self.load_categories()
         self.load_inventory()
 
+    def apply_assistant_action(self, action: dict) -> None:
+        if action.get("action") != "search_product":
+            return
+        target = str(action.get("target", "") or "").strip()
+        if not target:
+            return
+        self.tabs.setCurrentIndex(0)
+        self.search_input.setText(target)
+        self.search_input.setFocus()
+        self.search_timer.stop()
+        self.load_inventory()
+
     def closeEvent(self, event):
         """Release resources only; closing must never trigger a database refresh."""
         for timer in self.findChildren(QTimer):

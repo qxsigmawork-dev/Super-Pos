@@ -5,14 +5,17 @@ import json
 import traceback
 import logging
 import threading
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QSize, QThread, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QColor, QFont, QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
-    QLabel, QMainWindow, QMessageBox, QPushButton, QStackedLayout, QStackedWidget, QVBoxLayout, QWidget
+    QAbstractButton, QApplication, QComboBox, QFrame, QGraphicsDropShadowEffect,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QPushButton, QStackedLayout, QStackedWidget, QTextEdit,
+    QVBoxLayout, QWidget,
 )
 
 from utils.db_path_resolver import get_resource_path
@@ -35,6 +38,9 @@ from views.messaging_widget import MessagingWidget
 from views.cashflow_window import CashflowWindow
 from views.ledger_dialog import LedgerDialog
 from views.dahua_camera_widget import DahuaCameraWidget
+from services.voice_service import VoiceCommandThread
+from utils.ai_agent import SuperPOSAgent
+from utils.floating_avatar import AssistantCommandThread, AssistantSpeechThread, FloatingAvatar
 
 # Define Asset Path
 DB_PATH = get_resource_path("super_pos.db")
@@ -57,6 +63,22 @@ class MainDashboardView(QWidget):
         self.setObjectName("LaunchDashboard")
         self.user_info = user_info or {"display_name": "Not signed in", "role": "Unknown"}
         self.db = db_manager or DatabaseManager(sqlite3.connect(str(DB_PATH)))
+        logged_in_username = self.user_info.get("username") or self.user_info.get("display_name", "")
+        self.ai_agent = SuperPOSAgent(
+            db_manager=self.db,
+            parent=self,
+            logged_in_username=logged_in_username,
+        )
+        self.ai_agent.module_requested.connect(self._open_assistant_module)
+        self.ai_agent.signal_sales_action.connect(self._handle_sales_action)
+        self.ai_agent.signal_ledger_action.connect(self._handle_ledger_action)
+        self.ai_agent.signal_settings_action.connect(self._handle_settings_action)
+        self.ai_agent.signal_inventory_action.connect(self._handle_inventory_action)
+        self._assistant_voice_qthread = None
+        self._assistant_voice_worker = None
+        self._assistant_command_thread = None
+        self._assistant_speech_thread = None
+        self._assistant_speech_queue = []
 
         # --- Window & Font Setup ---
         configured_shop_name = str(self.db.get_setting("shop_name", "SuperPOS") or "SuperPOS").strip()
@@ -146,8 +168,9 @@ class MainDashboardView(QWidget):
         self.active_windows = {}
 
         for number, (label, image) in enumerate(modules):
-            tile = QPushButton("")
+            tile = QPushButton(label)
             tile.setObjectName("LaunchTile")
+            tile.setAccessibleName(label)
             tile.setMinimumSize(132,132)
             tile.setCursor(Qt.CursorShape.PointingHandCursor)
             card = QFrame(); card.setObjectName("ModuleCard"); card.setMinimumSize(132, 132)
@@ -162,6 +185,7 @@ class MainDashboardView(QWidget):
             grid.addWidget(card, number // 5, number % 5)
             self.module_buttons[label] = tile
             if label == "CLOSE SESSION":
+                tile.setText("")
                 tile.setProperty("isCloseButton", True)
                 tile.clicked.connect(self._handle_close_session_shutdown)
             else:
@@ -196,6 +220,163 @@ class MainDashboardView(QWidget):
         self.stats_timer.timeout.connect(self.refresh_statistics_board)
         self.stats_timer.start()
         self.refresh_statistics_board()
+        QTimer.singleShot(0, self._position_assistant_footer)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_assistant_footer()
+
+    def _position_assistant_footer(self) -> None:
+        if not hasattr(self, "assistant_footer"):
+            return
+
+        self.assistant_footer.adjustSize()
+        panel_width = self.stats_panel.width() or 320
+        if self.stats_panel.isHidden():
+            panel_x = self.width() - 36 - panel_width
+            panel_bottom = self.height() - 72
+        else:
+            panel_origin = self.stats_panel.mapTo(self, QPoint(0, 0))
+            panel_x = panel_origin.x()
+            panel_bottom = panel_origin.y() + self.stats_panel.height()
+
+        x = panel_x + (panel_width - self.assistant_footer.width()) // 2
+        y = panel_bottom - self.assistant_footer.height() - 18
+        self.assistant_footer.move(max(8, x), max(8, y))
+        self.assistant_footer.setVisible(True)
+        self.assistant_footer.raise_()
+        self.assistant_avatar.raise_()
+
+    def _toggle_assistant_voice(self) -> None:
+        if self._assistant_voice_qthread is not None and self._assistant_voice_qthread.isRunning():
+            self.assistant_avatar.set_state("processing")
+            if self._assistant_voice_worker is not None:
+                self._assistant_voice_worker.stop_and_process()
+            return
+
+        if self._assistant_command_thread is not None and self._assistant_command_thread.isRunning():
+            self.assistant_avatar.set_state("idle")
+            self.assistant_avatar.show_message("Pehle pichla jawab mukammal hone dein.")
+            return
+
+        api_key = str(self.db.get_setting("gemini_api_key", "") or "").strip()
+        if not api_key:
+            api_key = str(self.db.get_setting("ai_api_key", "") or "").strip()
+        if not api_key:
+            self.assistant_avatar.set_state("idle")
+            self.assistant_avatar.show_message("Settings mein Gemini API key save karein.")
+            return
+
+        self._assistant_voice_qthread = QThread(self)
+        self._assistant_voice_worker = VoiceCommandThread(
+            gemini_api_key=api_key,
+            transcription_only=True,
+        )
+        self._assistant_voice_worker.moveToThread(self._assistant_voice_qthread)
+        self._assistant_voice_worker.mic_ready.connect(self._on_assistant_mic_ready)
+        self._assistant_voice_worker.transcription_ready.connect(
+            self._handle_assistant_transcription,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._assistant_voice_worker.error_occurred.connect(self._on_assistant_voice_error)
+        self._assistant_voice_worker.status_changed.connect(self._on_assistant_voice_status)
+        self._assistant_voice_worker.finished.connect(self._assistant_voice_qthread.quit)
+        self._assistant_voice_worker.finished.connect(self._assistant_voice_worker.deleteLater)
+        self._assistant_voice_qthread.started.connect(self._assistant_voice_worker.start_recording)
+        self._assistant_voice_qthread.finished.connect(self._on_assistant_voice_thread_finished)
+        self._assistant_voice_qthread.finished.connect(self._assistant_voice_qthread.deleteLater)
+        self.assistant_avatar.set_state("listening")
+        self._assistant_voice_qthread.start()
+
+    def _on_assistant_mic_ready(self) -> None:
+        self.assistant_avatar.set_state("listening")
+
+    def _on_assistant_voice_status(self, status: str) -> None:
+        if status == "Speech ended; processing...":
+            self.assistant_avatar.set_state("processing")
+
+    def _on_assistant_voice_error(self, message: str) -> None:
+        self.assistant_avatar.set_state("idle")
+        self.assistant_avatar.show_message(str(message))
+
+    def _on_assistant_voice_thread_finished(self) -> None:
+        self._assistant_voice_qthread = None
+        self._assistant_voice_worker = None
+
+    def _handle_assistant_transcription(self, text: str) -> None:
+        self.assistant_avatar.set_state("processing")
+        self.assistant_avatar.show_message(f"Suna: {text}")
+        main_window = self.window()
+        refresh_registry = getattr(main_window, "_refresh_ui_registry", None)
+        if callable(refresh_registry):
+            refresh_registry()
+        thread = AssistantCommandThread(self.ai_agent, text, self)
+        self._assistant_command_thread = thread
+        thread.response_ready.connect(self._on_assistant_response)
+        thread.finished.connect(self._on_assistant_command_finished)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    def _on_assistant_reply(self, reply: str) -> None:
+        self._on_assistant_response(reply, [])
+
+    def _on_assistant_response(self, reply: str, actions: list[dict]) -> None:
+        self._speak_assistant_reply(reply)
+        for action in actions:
+            self.ai_agent._dispatch_action(action)
+        self.assistant_avatar.set_state("idle")
+        self.assistant_avatar.show_message(reply)
+
+    def _speak_assistant_reply(self, reply: str) -> None:
+        reply = str(reply or "").strip()
+        if not reply:
+            return
+        self._assistant_speech_queue.append(reply)
+        self._start_next_assistant_speech()
+
+    def _start_next_assistant_speech(self) -> None:
+        if self._assistant_speech_thread is not None and self._assistant_speech_thread.isRunning():
+            return
+        if not self._assistant_speech_queue:
+            return
+
+        thread = AssistantSpeechThread(self._assistant_speech_queue.pop(0), self)
+        self._assistant_speech_thread = thread
+        thread.speech_error.connect(lambda message: LOG.warning("Assistant speech unavailable: %s", message))
+        thread.finished.connect(lambda worker=thread: self._assistant_speech_finished(worker))
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    def _assistant_speech_finished(self, thread) -> None:
+        if self._assistant_speech_thread is thread:
+            self._assistant_speech_thread = None
+        QTimer.singleShot(0, self._start_next_assistant_speech)
+
+    def _on_assistant_command_finished(self) -> None:
+        if self._assistant_command_thread is self.sender():
+            self._assistant_command_thread = None
+
+    def _open_assistant_module(self, module: str) -> None:
+        button = self.module_buttons.get(module)
+        handler = self._module_handlers().get(module)
+        if button is None or handler is None:
+            return
+        if not button.isEnabled():
+            self.assistant_avatar.show_message("Aapke account ko is module ki ijazat nahi hai.")
+            return
+        handler()
+
+    def _handle_ledger_action(self, action: dict) -> None:
+        self.open_ledger(action)
+
+    def _handle_sales_action(self, action: dict) -> None:
+        self.open_sales_counter(action)
+
+    def _handle_settings_action(self, action: dict) -> None:
+        self.open_settings(action)
+
+    def _handle_inventory_action(self, action: dict) -> None:
+        self.open_stock_manager(action)
 
     def update_header_branding(self) -> None:
         """Refresh the header title and city badge from persisted business settings."""
@@ -332,15 +513,31 @@ class MainDashboardView(QWidget):
         metrics_layout.addWidget(stock_row)
         metrics_layout.addWidget(self.sync_label)
 
+        self.assistant_footer = QWidget(self)
+        assistant_footer_layout = QVBoxLayout(self.assistant_footer)
+        assistant_footer_layout.setContentsMargins(0, 0, 0, 0)
+        assistant_footer_layout.setSpacing(0)
+        self.assistant_avatar = FloatingAvatar(self.assistant_footer)
+        self.assistant_avatar.assistant_clicked.connect(self._toggle_assistant_voice)
+        assistant_footer_layout.addWidget(
+            self.assistant_avatar,
+            0,
+            Qt.AlignmentFlag.AlignHCenter,
+        )
+
         panel_layout.addWidget(header_label)
         panel_layout.addWidget(separator)
         panel_layout.addWidget(subtitle_label)
         panel_layout.addWidget(metrics_container)
         panel_layout.addStretch()
-        watermark = QLabel("ITALO Digital")
-        watermark.setAlignment(Qt.AlignmentFlag.AlignRight)
-        watermark.setStyleSheet("color:#1E3A8A; font-family:'Segoe Script','Brush Script MT',cursive; font-size:20px; font-style:italic; font-weight:800; padding-top:12px; background:transparent; border:none;")
-        panel_layout.addWidget(watermark)
+        self.watermark = QLabel("ITALO Digital")
+        self.watermark.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.watermark.setStyleSheet("color:#1E3A8A; font-family:'Segoe Script','Brush Script MT',cursive; font-size:20px; font-style:italic; font-weight:800; padding:0; background:transparent; border:none;")
+        assistant_footer_layout.addWidget(
+            self.watermark,
+            0,
+            Qt.AlignmentFlag.AlignHCenter,
+        )
 
     def _table_exists(self, cursor, table_name: str) -> bool:
         try:
@@ -527,7 +724,7 @@ class MainDashboardView(QWidget):
             "AI ASSISTANT": self.open_ai_assistant,
         }
 
-    def _launch_fresh(self, key, factory, *, maximized=False):
+    def _launch_fresh(self, key, factory, *, maximized=False, action=None):
         """Close and discard any old module, then display a new instance.
 
         Top-level widgets are deliberately never reused.  A Python wrapper can
@@ -554,6 +751,13 @@ class MainDashboardView(QWidget):
                 window.show()
             window.raise_()
             window.activateWindow()
+            main_window = self.window()
+            refresh_registry = getattr(main_window, "_refresh_ui_registry", None)
+            if callable(refresh_registry):
+                refresh_registry()
+            apply_action = getattr(window, "apply_assistant_action", None)
+            if action and callable(apply_action):
+                apply_action(action)
             return window
         except Exception as exc:
             self.active_windows.pop(key, None)
@@ -571,10 +775,10 @@ class MainDashboardView(QWidget):
             QMessageBox.critical(self, "Error Opening Module", f"Could not open the {key.replace('_', ' ')} module.\n\n{exc}")
             return None
 
-    def open_sales_counter(self): return self._launch_fresh("sales_counter", lambda: SalesWindow(user_info=self.user_info), maximized=True)
-    def open_stock_manager(self): return self._launch_fresh("stock_manager", InventoryWindow, maximized=True)
+    def open_sales_counter(self, action=None): return self._launch_fresh("sales_counter", lambda: SalesWindow(user_info=self.user_info), maximized=True, action=action)
+    def open_stock_manager(self, action=None): return self._launch_fresh("stock_manager", InventoryWindow, maximized=True, action=action)
     def open_returns_history(self): return self._launch_fresh("returns_history", lambda: ReturnsHistoryWindow(user_info=self.user_info))
-    def open_ledger(self): return self._launch_fresh("ledger", lambda: LedgerDialog(parent=self))
+    def open_ledger(self, action=None): return self._launch_fresh("ledger", lambda: LedgerDialog(parent=self), action=action)
     def open_dahua_camera(self): return self._launch_fresh("dahua_camera", DahuaCameraWidget)
     def open_expense_tracker(self): return self._launch_fresh("expense_tracker", ExpenseWindow)
     def open_reports(self): return self._launch_fresh("reports", ReportsWindow, maximized=True)
@@ -582,13 +786,14 @@ class MainDashboardView(QWidget):
     def open_cash_flow(self): return self._launch_fresh("cash_flow", lambda: CashflowWindow(user_name=self.user_info.get("display_name", "Unknown")))
     def open_backup(self): return self._launch_fresh("backup", lambda: BackupWindow(parent=self))
     def open_user_management(self): return self._launch_fresh("user_management", lambda: UserManagementWindow(user_info=self.user_info))
-    def open_settings(self):
+    def open_settings(self, action=None):
         return self._launch_fresh(
             "settings",
             lambda: SystemSettingsWindow(
                 db_manager=self.db,
                 branding_callback=self.update_header_branding,
             ),
+            action=action,
         )
     def open_db_config(self): return self._launch_fresh("db_config", DatabaseHubWidget)
     def open_database_hub(self): return self._launch_fresh("database_hub", DatabaseHubWidget)
@@ -694,6 +899,7 @@ class MainDashboardView(QWidget):
                 button.setEnabled(permitted)
         if self._is_valid_qt_object(self.stats_panel):
             self.stats_panel.setVisible(not is_cashier)
+            QTimer.singleShot(0, self._position_assistant_footer)
 
 # --- Main Application Window Shell ---
 
@@ -720,6 +926,12 @@ class MainWindow(QMainWindow):
         self.messaging_widget = MessagingWidget(self.db)
         self.stacked_widget.addWidget(self.messaging_widget)
         self.setCentralWidget(self.stacked_widget)
+
+        self.ui_registry = {}
+        self.navigation_buttons = {}
+        self._refresh_ui_registry()
+        self.dashboard_widget.ai_agent.button_requested.connect(self._handle_button_request)
+        self.dashboard_widget.ai_agent.ui_action_requested.connect(self._handle_ui_action)
 
         self.btn_messaging = self.dashboard_widget.module_buttons["MESSAGING"]
         self.btn_messaging.clicked.connect(
@@ -751,6 +963,108 @@ class MainWindow(QMainWindow):
             shortcut = QShortcut(QKeySequence(key_sequence), self)
             shortcut.activated.connect(action)
             self._global_shortcuts[key_sequence] = shortcut
+
+    def _refresh_ui_registry(self) -> None:
+        controls = {id(button): button for button in self.findChildren(QPushButton)}
+        app = QApplication.instance()
+        if app is not None:
+            for widget in app.allWidgets():
+                if isinstance(widget, (QAbstractButton, QLineEdit, QComboBox, QTextEdit, QPlainTextEdit)):
+                    controls[id(widget)] = widget
+
+        records = []
+        for widget in controls.values():
+            if isinstance(widget, QPushButton) and widget.objectName() == "LaunchTile":
+                base_name = widget.text().strip() or widget.accessibleName().strip()
+            else:
+                base_name = widget.objectName().strip() or widget.accessibleName().strip()
+                if not base_name and isinstance(widget, QAbstractButton):
+                    base_name = widget.text().strip()
+                if not base_name:
+                    placeholder = getattr(widget, "placeholderText", None)
+                    base_name = str(placeholder() if callable(placeholder) else "").strip()
+                if not base_name:
+                    base_name = type(widget).__name__
+            records.append((base_name, widget))
+
+        name_counts = Counter(name for name, _widget in records)
+        registry = {}
+        for base_name, widget in records:
+            target_name = base_name
+            if name_counts[base_name] > 1:
+                context = []
+                top_level = widget.window()
+                title = top_level.windowTitle().strip() if top_level is not None else ""
+                if title:
+                    context.append(title)
+                parent = widget.parentWidget()
+                parent_names = []
+                while parent is not None and parent is not self:
+                    parent_name = parent.objectName().strip() or parent.windowTitle().strip()
+                    if parent_name:
+                        parent_names.append(parent_name)
+                    parent = parent.parentWidget()
+                context.extend(reversed(parent_names))
+                target_name = f"{base_name} [{'/'.join(context) or type(widget).__name__}]"
+            duplicate_index = 2
+            unique_name = target_name
+            while unique_name in registry:
+                unique_name = f"{target_name} #{duplicate_index}"
+                duplicate_index += 1
+            registry[unique_name] = widget
+
+        self.ui_registry = registry
+        self.navigation_buttons = {
+            button.text().strip() or button.accessibleName().strip(): button
+            for button in self.findChildren(QPushButton)
+            if button.objectName() == "LaunchTile"
+            and (button.text().strip() or button.accessibleName().strip())
+        }
+        agent = self.dashboard_widget.ai_agent
+        agent.set_navigation_button_names(self.navigation_buttons)
+        agent.set_ui_action_names(self.ui_registry)
+
+    def _handle_ui_action(self, action: dict) -> None:
+        self._refresh_ui_registry()
+        target = str(action.get("target", "") or "").strip()
+        action_type = str(action.get("action_type", "")).strip().lower()
+        if action_type == "send_message":
+            messaging_button = self.navigation_buttons.get("MESSAGING")
+            if messaging_button is None or not messaging_button.isEnabled():
+                self.dashboard_widget.assistant_avatar.show_message("Messaging is not available for this account.")
+                return
+            messaging_button.click()
+            sent, error = self.messaging_widget.send_assistant_message(
+                target,
+                str(action.get("message_body", "") or ""),
+            )
+            if not sent:
+                self.dashboard_widget.assistant_avatar.show_message(error)
+            return
+
+        control = self.ui_registry.get(target)
+        if control is None or not control.isEnabled():
+            self.dashboard_widget.assistant_avatar.show_message(f"I could not access '{target}'.")
+            return
+
+        if action_type == "click" and isinstance(control, QAbstractButton):
+            control.click()
+            self._refresh_ui_registry()
+        elif action_type == "set_text":
+            value = str(action.get("value", ""))
+            if isinstance(control, QLineEdit):
+                control.setText(value)
+            elif isinstance(control, QTextEdit):
+                control.setPlainText(value)
+            elif isinstance(control, QPlainTextEdit):
+                control.setPlainText(value)
+            elif isinstance(control, QComboBox) and control.isEditable():
+                control.setCurrentText(value)
+
+    def _handle_button_request(self, target: str) -> None:
+        button = self.navigation_buttons.get(str(target or "").strip())
+        if button is not None and button.isEnabled():
+            button.click()
 
     def toggle_fullscreen(self) -> None:
         if self.isFullScreen():

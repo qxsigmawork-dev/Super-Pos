@@ -9,7 +9,7 @@ import time
 import wave
 from typing import Any
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, Qt, Signal, Slot
 
 from services.ai_base_service import get_active_gemini_model
 
@@ -257,25 +257,47 @@ class VoiceCommandThread(QObject):
     status_changed = Signal(str)
     audio_level_changed = Signal(float)
     commands_detected = Signal(dict)
+    transcription_ready = Signal(str)
     error_occurred = Signal(str)
     finished = Signal()
     mic_ready = Signal()  # Emitted when hardware mic starts actively recording
     _start_requested = Signal()
     _stop_requested = Signal()
 
-    def __init__(self, gemini_api_key: str = "", catalog_context: str = "", parent=None):
+    def __init__(
+        self,
+        gemini_api_key: str = "",
+        catalog_context: str = "",
+        parent=None,
+        transcription_only: bool = False,
+        silence_timeout: float = 1.2,
+        listen_timeout: float = 5.0,
+        phrase_time_limit: float = 10.0,
+    ):
         super().__init__(parent)
         self.setObjectName("VoiceAudioWorker")
         self.api_key = str(gemini_api_key or "").strip()
         self.catalog_context = str(catalog_context or "").strip()
+        self.transcription_only = transcription_only
+        self.silence_timeout = max(0.1, float(silence_timeout))
+        self.listen_timeout = max(0.1, float(listen_timeout))
+        self.phrase_time_limit = max(0.1, float(phrase_time_limit))
         self.samplerate = 16000
         self.frames: list[Any] = []
         self.stream = None
         self._frames_lock = threading.Lock()
         self._recording = False
         self._is_hardware_ready = False
+        self._recording_started_at: float | None = None
+        self._speech_started_at: float | None = None
+        self._last_speech_at: float | None = None
+        self._auto_stop_requested = False
+        self._no_speech_detected = False
         self._start_requested.connect(self._start_recording_impl)
-        self._stop_requested.connect(self._stop_and_process_impl)
+        self._stop_requested.connect(
+            self._stop_and_process_impl,
+            Qt.ConnectionType.QueuedConnection,
+        )
 
     def start_recording(self) -> None:
         self._start_requested.emit()
@@ -291,6 +313,12 @@ class VoiceCommandThread(QObject):
             with self._frames_lock:
                 self.frames.clear()
             self._is_hardware_ready = False  # Reset hardware ready flag
+            self._recording_started_at = time.monotonic()
+            self._speech_started_at = None
+            self._last_speech_at = None
+            self._auto_stop_requested = False
+            self._no_speech_detected = False
+            self._recording = True
             self.stream = sd.InputStream(
                 samplerate=16000,
                 channels=1,
@@ -298,9 +326,9 @@ class VoiceCommandThread(QObject):
                 callback=self.audio_callback,
             )
             self.stream.start()
-            self._recording = True
             self.status_changed.emit("Listening...")
         except Exception as exc:
+            self._recording = False
             self.error_occurred.emit(f"Voice recording failed: {exc}")
             self.finished.emit()
 
@@ -309,14 +337,41 @@ class VoiceCommandThread(QObject):
             self.status_changed.emit(str(status))
         if not self._recording:
             return
-        # Hardware handshake: emit mic_ready signal when first real audio arrives
-        if not self._is_hardware_ready and np.any(indata):
+
+        now = time.monotonic()
+        audio = np.asarray(indata, dtype=np.float32)
+        rms_level = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
+        speech_detected = rms_level >= 350.0
+
+        # Hardware handshake: emit mic_ready only after the input contains speech-level audio.
+        if not self._is_hardware_ready and speech_detected:
             self._is_hardware_ready = True
             self.mic_ready.emit()
         with self._frames_lock:
             self.frames.append(indata.copy())
         volume = float(np.linalg.norm(indata) * 10)
         self.audio_level_changed.emit(max(0.0, min(100.0, volume)))
+
+        if speech_detected:
+            if self._speech_started_at is None:
+                self._speech_started_at = now
+            self._last_speech_at = now
+
+        stop_reason = None
+        if self._speech_started_at is None:
+            if self._recording_started_at is not None and now - self._recording_started_at >= self.listen_timeout:
+                stop_reason = "no_speech"
+        elif now - self._speech_started_at >= self.phrase_time_limit:
+            stop_reason = "phrase_limit"
+        elif self._last_speech_at is not None and now - self._last_speech_at >= self.silence_timeout:
+            stop_reason = "silence"
+
+        if stop_reason and not self._auto_stop_requested:
+            self._auto_stop_requested = True
+            self._no_speech_detected = stop_reason == "no_speech"
+            if not self._no_speech_detected:
+                self.status_changed.emit("Speech ended; processing...")
+            self._stop_requested.emit()
 
     @Slot()
     def _stop_and_process_impl(self) -> None:
@@ -328,6 +383,10 @@ class VoiceCommandThread(QObject):
                 self.stream.stop()
                 self.stream.close()
                 self.stream = None
+            if self._no_speech_detected:
+                raise RuntimeError(
+                    f"No speech detected within {self.listen_timeout:g} seconds. Please try again."
+                )
             with self._frames_lock:
                 frames = list(self.frames)
             if not frames:
@@ -342,6 +401,25 @@ class VoiceCommandThread(QObject):
 
             client = genai.Client(api_key=self.api_key)
             audio_part = types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")
+            if self.transcription_only:
+                prompt = (
+                    "Transcribe the complete recording exactly as spoken. "
+                    "Write Urdu and Roman Urdu in Latin/Roman letters, keep English words in English, "
+                    "and return only the transcription with no explanation."
+                )
+                self.status_changed.emit("Converting speech to text...")
+                response = self._generate_with_model_retry(
+                    client,
+                    contents=[audio_part, prompt],
+                    config=types.GenerateContentConfig(temperature=0.0),
+                )
+                transcript = str(getattr(response, "text", "") or "").strip()
+                if not transcript:
+                    raise RuntimeError("Speech could not be transcribed. Please try again.")
+                self.transcription_ready.emit(transcript)
+                self.status_changed.emit("Speech transcribed")
+                return
+
             prompt = (
                 "Listen carefully to the ENTIRE audio recording from start to end.\n"
                 "The shopkeeper may dictate 1 to 50 items in a continuous flow.\n"

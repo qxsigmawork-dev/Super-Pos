@@ -133,6 +133,18 @@ class SystemSettingsWindow(QWidget):
         button_layout.addWidget(self.reset_btn)
         main_layout.addLayout(button_layout)
 
+    def apply_assistant_action(self, action: dict) -> None:
+        if action.get("action") != "navigate_tab":
+            return
+        target = str(action.get("target", "") or "").strip().lower().replace("-", "_")
+        if target not in {"api_keys", "api_key", "ai_settings", "ai"}:
+            return
+        for index in range(self.tabs.count()):
+            tab_name = self.tabs.tabText(index).lower()
+            if "ai" in tab_name or "api" in tab_name:
+                self.tabs.setCurrentIndex(index)
+                return
+
     def _create_appearance_tab(self):
         """Creates the 'Appearance' tab for theme settings."""
         widget = QWidget()

@@ -15,7 +15,7 @@ try:
 except ImportError:
     requests = None
 
-from PySide6.QtCore import QThread, QUrl, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from utils.db_path_resolver import get_db_connection
 
@@ -261,3 +261,78 @@ class WhatsAppDispatchWorker(QThread):
             self.item_processed.emit(row_index, status, success); self._emit_log(status); self.progress.emit(row_index + 1, total)
             if row_index < total - 1: self.msleep(int(self.delay_seconds * 1000))
         self._emit_log(f"WhatsApp dispatch complete: {sent}/{total} message(s) dispatched."); self.dispatch_finished.emit(sent)
+
+
+class _QueuedMessageWorker(QThread):
+    result = Signal(bool, str)
+
+    def __init__(self, payload: dict[str, Any], parent=None):
+        super().__init__(parent)
+        self.payload = payload
+
+    def run(self) -> None:
+        if requests is None:
+            self.result.emit(False, "The requests package is unavailable.")
+            return
+
+        number = self.payload["number"]
+        pdf_path = self.payload.get("pdf_path")
+        if pdf_path:
+            endpoint = "http://127.0.0.1:3000/send-pdf"
+            body = {
+                "number": number,
+                "pdf_path": str(Path(pdf_path).resolve()),
+                "caption": self.payload["text"],
+                "filename": Path(pdf_path).name,
+            }
+        else:
+            endpoint = "http://127.0.0.1:3000/send-message"
+            body = {"number": number, "message": self.payload["text"]}
+
+        try:
+            response = requests.post(endpoint, json=body, timeout=10)
+            response.raise_for_status()
+            result = response.json()
+            if result.get("status") != "success":
+                raise RuntimeError(result.get("message", "WhatsApp bridge rejected the message."))
+            self.result.emit(True, f"WhatsApp bridge accepted a queued message for {number}.")
+        except Exception as exc:
+            self.result.emit(False, f"Queued WhatsApp message failed for {number}: {exc}")
+
+
+class MessageQueueManager(QObject):
+    """Dispatch bill messages to the local bridge at a controlled interval."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.queue: list[dict[str, Any]] = []
+        self._workers: set[_QueuedMessageWorker] = set()
+        self.timer = QTimer(self)
+        self.timer.setInterval(15_000)
+        self.timer.timeout.connect(self._send_next)
+        self.timer.start()
+
+    def enqueue(self, number: Any, text: str, pdf_path: str | Path | None = None) -> bool:
+        formatted_number = format_pakistan_phone(number)
+        safe_text = str(text or "").strip()
+        if not formatted_number or not safe_text:
+            return False
+
+        self.queue.append({
+            "number": formatted_number,
+            "text": safe_text,
+            "pdf_path": str(pdf_path) if pdf_path else None,
+        })
+        return True
+
+    def _send_next(self) -> None:
+        if not self.queue:
+            return
+
+        payload = self.queue.pop(0)
+        worker = _QueuedMessageWorker(payload, self)
+        self._workers.add(worker)
+        worker.result.connect(lambda _success, message: _log(message))
+        worker.finished.connect(lambda worker=worker: self._workers.discard(worker))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
