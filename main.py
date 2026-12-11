@@ -1,25 +1,18 @@
 import atexit
-import sys
+import json
 import os
 import shutil
+import socket
 import subprocess
+import sys
 import threading
 import traceback
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-try:
-    import uvicorn
-except ImportError:  # Optional in this rollback environment
-    uvicorn = None
-
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtCore import QObject, Qt
-
-try:
-    from api_server import app as fastapi_app
-except Exception:
-    fastapi_app = None
 
 from views.login_window import LoginWindow
 from views.main_window import MainWindow
@@ -57,6 +50,71 @@ def _whatsapp_bridge_directory() -> str:
     return os.path.join(roots[0], "whatsapp_bridge")
 
 
+def _whatsapp_bridge_log_path() -> Path:
+    log_root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    return log_root / "SuperPOS" / "logs" / "whatsapp_bridge.log"
+
+
+def _bridge_health(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/health",
+            timeout=0.5,
+        ) as response:
+            health = json.loads(response.read().decode("utf-8"))
+        if not isinstance(health, dict):
+            return False
+        return health.get("service") == "superpos-whatsapp-bridge" and health.get("api_version", 0) >= 3
+    except (OSError, ValueError):
+        return False
+
+
+def _legacy_bridge_status(port: int) -> str | None:
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/status",
+            timeout=0.5,
+        ) as response:
+            status = json.loads(response.read().decode("utf-8"))
+        if not isinstance(status, dict):
+            return None
+        return status.get("status")
+    except (OSError, ValueError):
+        return None
+
+
+def _select_whatsapp_bridge_port() -> tuple[int, bool]:
+    for port in range(3000, 3011):
+        if _bridge_health(port):
+            return port, True
+
+        legacy_status = _legacy_bridge_status(port)
+        if legacy_status in {"connected", "waiting_for_scan"}:
+            return port, True
+
+    for port in range(3000, 3011):
+        with socket.socket() as port_probe:
+            try:
+                port_probe.bind(("127.0.0.1", port))
+                if port != 3000:
+                    print(
+                        f"Port 3000 is unavailable; starting the WhatsApp bridge "
+                        f"on port {port}."
+                    )
+                return port, False
+            except OSError:
+                continue
+
+    with socket.socket() as fallback_probe:
+        fallback_probe.bind(("127.0.0.1", 0))
+        fallback_port = fallback_probe.getsockname()[1]
+    print(
+        "Ports 3000-3010 are unavailable; "
+        f"starting the WhatsApp bridge on port {fallback_port}."
+    )
+    return fallback_port, False
+
+
 def start_whatsapp_bridge() -> None:
     """Start the local Baileys bridge without opening a console window."""
     global bridge_process
@@ -69,6 +127,12 @@ def start_whatsapp_bridge() -> None:
         print(f"WhatsApp bridge not started: server.js not found at {server_file}")
         return
 
+    bridge_port, bridge_is_running = _select_whatsapp_bridge_port()
+    os.environ["SUPERPOS_WHATSAPP_BRIDGE_PORT"] = str(bridge_port)
+    if bridge_is_running:
+        print(f"Using the WhatsApp bridge at 127.0.0.1:{bridge_port}.")
+        return
+
     bundled_node = get_resource_path(os.path.join("node_runtime", "node.exe"))
     node_executable = bundled_node if os.path.isfile(bundled_node) else shutil.which("node")
     if not node_executable:
@@ -76,6 +140,8 @@ def start_whatsapp_bridge() -> None:
         return
 
     environment = os.environ.copy()
+    environment["PORT"] = str(bridge_port)
+    log_path = _whatsapp_bridge_log_path()
     if getattr(sys, "frozen", False):
         app_data = os.environ.get("APPDATA") or os.path.expanduser("~")
         auth_directory = os.path.join(app_data, "SuperPOS", "whatsapp_auth")
@@ -84,14 +150,25 @@ def start_whatsapp_bridge() -> None:
 
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
-        bridge_process = subprocess.Popen(
-            [node_executable, "server.js"],
-            cwd=bridge_directory,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creation_flags,
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as log_file:
+            log_file.write(
+                f"\n[{datetime.now().isoformat(timespec='seconds')}] "
+                f"Starting WhatsApp bridge on 127.0.0.1:{bridge_port}.\n"
+            )
+            log_file.flush()
+            bridge_process = subprocess.Popen(
+                [node_executable, "server.js"],
+                cwd=bridge_directory,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                creationflags=creation_flags,
+            )
+        print(
+            f"Starting WhatsApp bridge on 127.0.0.1:{bridge_port}; "
+            f"logs: {log_path}"
         )
     except OSError as error:
         bridge_process = None
@@ -120,11 +197,8 @@ atexit.register(stop_whatsapp_bridge)
 
 
 def run_api() -> None:
-    """Run the local FastAPI server without blocking the Qt UI thread."""
-    if uvicorn is None or fastapi_app is None:
-        print("FastAPI server skipped: API dependencies are not installed in this environment.")
-        return
-    uvicorn.run(fastapi_app, host="0.0.0.0", port=8000)
+    """Compatibility no-op; the standalone API server is disabled."""
+    return
 
 
 def prewarm_voice_stock() -> None:
@@ -346,9 +420,6 @@ def main():
 
     controller = AppController(app)
     controller.run()
-
-    api_thread = threading.Thread(target=run_api, daemon=True)
-    api_thread.start()
 
     sys.exit(app.exec())
 

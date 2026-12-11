@@ -39,6 +39,7 @@ from views.cashflow_window import CashflowWindow
 from views.ledger_dialog import LedgerDialog
 from views.dahua_camera_widget import DahuaCameraWidget
 from services.voice_service import VoiceCommandThread
+from services.khata_reminder_service import KhataReminderScheduler
 from utils.ai_agent import SuperPOSAgent
 from utils.floating_avatar import AssistantCommandThread, AssistantSpeechThread, FloatingAvatar
 
@@ -795,6 +796,19 @@ class MainDashboardView(QWidget):
             ),
             action=action,
         )
+        if settings_window is not None and not getattr(
+            settings_window, "_sales_preferences_connected", False
+        ):
+            settings_window.settings_saved.connect(self._refresh_sales_preferences)
+            settings_window._sales_preferences_connected = True
+        return settings_window
+
+    def _refresh_sales_preferences(self) -> None:
+        sales_window = self.active_windows.get("sales_counter")
+        if self._is_valid_qt_object(sales_window) and hasattr(
+            sales_window, "refresh_runtime_settings"
+        ):
+            sales_window.refresh_runtime_settings()
     def open_db_config(self): return self._launch_fresh("db_config", DatabaseHubWidget)
     def open_database_hub(self): return self._launch_fresh("database_hub", DatabaseHubWidget)
     def open_ai_assistant(self):
@@ -925,6 +939,8 @@ class MainWindow(QMainWindow):
         self.stacked_widget.addWidget(self.dashboard_widget)
         self.messaging_widget = MessagingWidget(self.db)
         self.stacked_widget.addWidget(self.messaging_widget)
+        self.khata_reminder_scheduler = KhataReminderScheduler(self)
+        self.logout_requested.connect(self.khata_reminder_scheduler.stop)
         self.setCentralWidget(self.stacked_widget)
 
         self.ui_registry = {}
@@ -1076,6 +1092,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         """Release the database connection owned by the persistent messaging page."""
+        self.khata_reminder_scheduler.stop()
         try:
             self.db.close()
         except sqlite3.Error:

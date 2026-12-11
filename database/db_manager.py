@@ -326,6 +326,9 @@ class DatabaseManager:
 
         # 3. Customer balance columns
         self.ensure_customer_balance_columns()
+        from utils.khata_reminders import ensure_khata_reminder_schema
+
+        ensure_khata_reminder_schema(self.connection)
 
     def ensure_customer_balance_columns(self) -> None:
         """Create or migrate any customer balance columns used across the app."""

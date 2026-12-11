@@ -6,11 +6,13 @@ import webbrowser
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import QMarginsF, Qt, QUrl, Slot
 
 from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
+from utils.whatsapp_bridge_client import whatsapp_bridge_url
 
 try:
     # SuperPOS uses PySide6.  Do not create a PyQt6 widget here: passing a
@@ -19,9 +21,9 @@ try:
     from PySide6.QtGui import QAction, QDesktopServices, QFont, QPageLayout, QPageSize, QTextDocument
     from PySide6.QtPrintSupport import QPrintDialog, QPrinter
     from PySide6.QtWidgets import (
-        QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+        QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
         QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-        QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+        QMessageBox, QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
         QVBoxLayout, QWidget,
     )
 except ImportError:
@@ -29,15 +31,16 @@ except ImportError:
     from PyQt6.QtGui import QAction, QDesktopServices, QFont, QPageLayout, QPageSize, QTextDocument
     from PyQt6.QtPrintSupport import QPrintDialog, QPrinter
     from PyQt6.QtWidgets import (
-        QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+        QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
         QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-        QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+        QMessageBox, QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
         QVBoxLayout, QWidget,
     )
 
 from utils.pdf_utils import export_html_to_pdf
 from database.db_manager import get_shop_metadata
 from views.messaging_widget import ApiRequestThread
+from utils.khata_reminders import ensure_khata_reminder_schema
 
 
 class CustomerEditDialog(QDialog):
@@ -50,20 +53,43 @@ class CustomerEditDialog(QDialog):
         layout = QFormLayout(self)
         self.name_input = QLineEdit(customer_data['name'])
         self.phone_input = QLineEdit(customer_data['phone'])
+        self.auto_reminder_enabled_check = QCheckBox(
+            "Enable automatic WhatsApp Khata reminders"
+        )
+        self.auto_reminder_enabled_check.setChecked(
+            bool(customer_data["auto_reminder_enabled"])
+        )
+        self.reminder_interval_spinbox = QSpinBox()
+        self.reminder_interval_spinbox.setRange(0, 90)
+        self.reminder_interval_spinbox.setSuffix(" days")
+        self.reminder_interval_spinbox.setSpecialValueText("Use global default")
+        self.reminder_interval_spinbox.setValue(
+            int(customer_data["reminder_interval_days"] or 0)
+        )
+        self.reminder_interval_spinbox.setEnabled(
+            self.auto_reminder_enabled_check.isChecked()
+        )
+        self.auto_reminder_enabled_check.toggled.connect(
+            self.reminder_interval_spinbox.setEnabled
+        )
         
         layout.addRow("Full Name / Shop:", self.name_input)
         layout.addRow("Phone Number:", self.phone_input)
+        layout.addRow(self.auto_reminder_enabled_check)
+        layout.addRow("Reminder Interval:", self.reminder_interval_spinbox)
         
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addRow(buttons)
 
-    def get_details(self) -> dict[str, str]:
+    def get_details(self) -> dict[str, Any]:
         """Returns the updated customer details."""
         return {
             "name": self.name_input.text().strip(),
-            "phone": self.phone_input.text().strip() or None
+            "phone": self.phone_input.text().strip() or None,
+            "auto_reminder_enabled": self.auto_reminder_enabled_check.isChecked(),
+            "reminder_interval_days": self.reminder_interval_spinbox.value() or None,
         }
 
 
@@ -119,6 +145,7 @@ class CustomerWindow(QWidget):
         if "current_balance" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN current_balance REAL NOT NULL DEFAULT 0")
         ledger_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(customer_ledger)")}
         if "description" not in ledger_columns: self.connection.execute("ALTER TABLE customer_ledger ADD COLUMN description TEXT")
+        ensure_khata_reminder_schema(self.connection)
         self._assign_missing_prefixes()
         self.connection.commit()
 
@@ -265,7 +292,7 @@ class CustomerWindow(QWidget):
         )
         self.send_reminder_button.setEnabled(False)
         request_thread = ApiRequestThread(
-            "http://127.0.0.1:3000/send-message",
+            whatsapp_bridge_url("send-message"),
             "POST",
             {"number": phone, "message": message},
             self,
@@ -467,6 +494,18 @@ class CustomerWindow(QWidget):
         form = QFormLayout(dialog); name = QLineEdit(); phone = QLineEdit()
         name.setPlaceholderText("Shop or customer name"); phone.setPlaceholderText("Phone number")
         form.addRow("Full Name / Shop:", name); form.addRow("Phone Number:", phone)
+        auto_reminder = QCheckBox("Enable automatic WhatsApp Khata reminders")
+        reminder_interval = QSpinBox()
+        reminder_interval.setRange(0, 90)
+        reminder_interval.setSuffix(" days")
+        reminder_interval.setSpecialValueText("Use global default")
+        reminder_interval.setToolTip(
+            "Set a customer-specific interval, or use the global interval."
+        )
+        reminder_interval.setEnabled(False)
+        auto_reminder.toggled.connect(reminder_interval.setEnabled)
+        form.addRow(auto_reminder)
+        form.addRow("Reminder Interval:", reminder_interval)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel); form.addRow(buttons)
         buttons.rejected.connect(dialog.reject)
         
@@ -477,8 +516,18 @@ class CustomerWindow(QWidget):
             try:
                 with self.connection:
                     cursor = self.connection.execute(
-                        "INSERT INTO customers(name,phone,is_khata) VALUES(?,?,1)",
-                        (name.text().strip(), phone.text().strip() or None),
+                        """
+                        INSERT INTO customers(
+                            name, phone, is_khata, auto_reminder_enabled,
+                            reminder_interval_days
+                        ) VALUES(?,?,1,?,?)
+                        """,
+                        (
+                            name.text().strip(),
+                            phone.text().strip() or None,
+                            int(auto_reminder.isChecked()),
+                            reminder_interval.value() or None,
+                        ),
                     )
                     customer_id = cursor.lastrowid
                     self._assign_missing_prefixes()
@@ -515,8 +564,19 @@ class CustomerWindow(QWidget):
             try:
                 with self.connection:
                     self.connection.execute(
-                        "UPDATE customers SET name = ?, phone = ? WHERE id = ?",
-                        (details['name'], details['phone'], self.selected_customer_id)
+                        """
+                        UPDATE customers
+                        SET name = ?, phone = ?, auto_reminder_enabled = ?,
+                            reminder_interval_days = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            details['name'],
+                            details['phone'],
+                            int(details['auto_reminder_enabled']),
+                            details['reminder_interval_days'],
+                            self.selected_customer_id,
+                        )
                     )
                 self._refresh_selected_customer()
             except sqlite3.Error as e:

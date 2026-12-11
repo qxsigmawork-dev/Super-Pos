@@ -18,6 +18,7 @@ except ImportError:
 from PySide6.QtCore import QObject, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from utils.db_path_resolver import get_db_connection
+from utils.whatsapp_bridge_client import whatsapp_bridge_url
 
 SESSION_DIRECTORY = Path(r"C:\SuperPOS_Data\whatsapp_session")
 WHATSAPP_WEB_URL = "https://web.whatsapp.com/"
@@ -79,14 +80,14 @@ def _get_db_setting(key: str, default: str = "", db_manager: Any = None) -> str:
 def _try_local_bridge(phone: str, message: str) -> bool:
     """Try to send via local headless WhatsApp bridge (Baileys microservice).
     
-    The bridge runs on http://127.0.0.1:3000 and provides silent, non-blocking message dispatch.
+    The bridge provides silent, non-blocking message dispatch on its selected local port.
     If unavailable or disconnected, returns False so fallback mechanisms can take over.
     """
     if requests is None:
         return False
     
     try:
-        bridge_url = "http://127.0.0.1:3000/send-message"
+        bridge_url = whatsapp_bridge_url("send-message")
         _log(f"Attempting local WhatsApp bridge for {phone}.")
         response = requests.post(
             bridge_url,
@@ -107,7 +108,7 @@ def _try_local_bridge(phone: str, message: str) -> bool:
             
     except requests.exceptions.ConnectionError:
         # Bridge not running - fallback gracefully
-        _log(f"Local WhatsApp bridge not running on 127.0.0.1:3000; using browser fallback.", logging.INFO)
+        _log("Local WhatsApp bridge is not running; using browser fallback.", logging.INFO)
         return False
     except requests.exceptions.Timeout:
         # Bridge timeout - don't wait, fallback immediately
@@ -135,7 +136,7 @@ def _open_whatsapp_url(phone: str, message: str) -> bool:
 def send_whatsapp_invoice_or_msg(phone: Any, message: str, db_manager: Any = None) -> bool:
     """Dispatch WhatsApp message with intelligent fallback chain:
     
-    1. Try local headless bridge (Baileys on http://127.0.0.1:3000)
+    1. Try the local headless Baileys bridge
     2. Try configured external API (if any)
     3. Fallback to browser-based WhatsApp Web opener
     
@@ -278,7 +279,7 @@ class _QueuedMessageWorker(QThread):
         number = self.payload["number"]
         pdf_path = self.payload.get("pdf_path")
         if pdf_path:
-            endpoint = "http://127.0.0.1:3000/send-pdf"
+            endpoint = whatsapp_bridge_url("send-pdf")
             body = {
                 "number": number,
                 "pdf_path": str(Path(pdf_path).resolve()),
@@ -286,7 +287,7 @@ class _QueuedMessageWorker(QThread):
                 "filename": Path(pdf_path).name,
             }
         else:
-            endpoint = "http://127.0.0.1:3000/send-message"
+            endpoint = whatsapp_bridge_url("send-message")
             body = {"number": number, "message": self.payload["text"]}
 
         try:

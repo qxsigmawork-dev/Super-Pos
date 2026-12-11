@@ -1,6 +1,8 @@
-"""Modern messaging UI placeholder with a clean two-tab layout."""
+"""Messaging center for customer accounts, quick messages, and WhatsApp setup."""
 
 from __future__ import annotations
+
+from io import BytesIO
 
 from PySide6.QtCore import QMarginsF, Qt, QSize, Signal, QTimer, QThread
 from PySide6.QtGui import QPageLayout, QPageSize, QPixmap, QTextDocument
@@ -8,6 +10,7 @@ from PySide6.QtPrintSupport import QPrinter
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -25,6 +28,35 @@ from PySide6.QtWidgets import (
     QWidget,
     QHeaderView,
 )
+
+from utils.whatsapp_bridge_client import whatsapp_bridge_url
+
+
+def _create_whatsapp_qr_pixmap(qr_value: str, max_size: QSize) -> QPixmap:
+    import qrcode
+
+    border = 4
+    qr_code = qrcode.QRCode(
+        error_correction=qrcode.constants.ERROR_CORRECT_L,
+        box_size=1,
+        border=border,
+    )
+    qr_code.add_data(qr_value)
+    qr_code.make(fit=True)
+
+    module_count = len(qr_code.modules) + 2 * border
+    available_size = min(max_size.width(), max_size.height())
+    qr_code.box_size = max(1, min(8, available_size // module_count))
+    qr_image = qr_code.make_image(fill_color="black", back_color="white").convert("RGB")
+
+    image_bytes = BytesIO()
+    qr_image.save(image_bytes, format="PNG")
+    pixmap = QPixmap()
+    if not pixmap.loadFromData(image_bytes.getvalue(), "PNG"):
+        raise ValueError("Qt could not decode the generated QR image.")
+    if pixmap.width() > max_size.width() or pixmap.height() > max_size.height():
+        raise ValueError("Generated QR image does not fit in the available frame.")
+    return pixmap
 
 
 class ApiRequestThread(QThread):
@@ -53,12 +85,27 @@ class ApiRequestThread(QThread):
                 result = {"result": result}
             result.setdefault("http_status", response.status_code)
         except Exception as error:
+            if (
+                getattr(error, "response", None) is not None
+                and error.response.status_code == 404
+                and self.url.endswith("/connect")
+            ):
+                result = {
+                    "status": "error",
+                    "http_status": 404,
+                    "message": (
+                        "This WhatsApp bridge is outdated and does not support connection "
+                        "setup. Close and reopen SuperPOS to start the updated bridge."
+                    ),
+                }
+                self.result_ready.emit(self, result)
+                return
             result = {"status": "error", "message": str(error)}
         self.result_ready.emit(self, result)
 
 
 class MessagingWidget(QWidget):
-    """Modern placeholder messaging UI for khata and quick message sending."""
+    """Messaging UI for customer accounts, quick messages, and WhatsApp setup."""
 
     back_requested = Signal()
 
@@ -69,6 +116,9 @@ class MessagingWidget(QWidget):
         self._api_threads = []
         self._api_request_callbacks = {}
         self._status_request_pending = False
+        self._displayed_whatsapp_qr = ""
+        self._logged_out_recovery_attempted = False
+        self._last_whatsapp_status = ""
 
         self.setWindowTitle("Messages")
         self.resize(1200, 760)
@@ -100,6 +150,11 @@ class MessagingWidget(QWidget):
             }
             QSplitter::handle {
                 background: #E2E8F0;
+            }
+            QFrame#whatsappCard {
+                background: #FFFFFF;
+                border: 1px solid #E2E8F0;
+                border-radius: 16px;
             }
             QLabel {
                 color: #0F172A;
@@ -155,35 +210,68 @@ class MessagingWidget(QWidget):
         self.whatsapp_status_timer.setInterval(3000)
         self.whatsapp_status_timer.timeout.connect(self._refresh_whatsapp_status)
         self.whatsapp_status_timer.start()
+        self._refresh_whatsapp_status()
 
     def _build_whatsapp_setup_tab(self) -> QWidget:
         container = QWidget()
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(16)
+        layout.setContentsMargins(32, 24, 32, 24)
+        layout.setSpacing(12)
         layout.addStretch()
+
+        card = QFrame()
+        card.setObjectName("whatsappCard")
+        card.setMaximumWidth(560)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(28, 24, 28, 24)
+        card_layout.setSpacing(14)
+
+        title = QLabel("Connect WhatsApp")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet("font-size: 22px; font-weight: 700; color: #0F172A;")
+        instructions = QLabel(
+            "<div style='line-height: 145%; padding: 6px 10px;'>"
+            "Open WhatsApp on your phone, go to Linked devices, and scan the QR code below."
+            "</div>"
+        )
+        instructions.setWordWrap(True)
+        instructions.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        instructions.setMinimumHeight(58)
+        instructions.setStyleSheet("font-size: 14px; color: #475569;")
 
         self.whatsapp_status_label = QLabel("Status: Checking...")
         self.whatsapp_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.whatsapp_status_label.setStyleSheet("font-size: 18px; font-weight: 700; color: #475569;")
-        layout.addWidget(self.whatsapp_status_label)
+        self.whatsapp_status_label.setWordWrap(True)
+        self.whatsapp_status_label.setStyleSheet("font-size: 15px; font-weight: 700; color: #475569;")
 
         self.whatsapp_qr_label = QLabel()
-        self.whatsapp_qr_label.setFixedSize(300, 300)
+        self.whatsapp_qr_label.setFixedSize(360, 360)
         self.whatsapp_qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.whatsapp_qr_label.setWordWrap(True)
+        self.whatsapp_qr_label.setText("Waiting for WhatsApp QR code…")
         self.whatsapp_qr_label.setStyleSheet(
-            "background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 8px;"
+            "background: #FFFFFF; border: 2px solid #CBD5E1; border-radius: 12px;"
+            "padding: 0px; color: #64748B; font-size: 14px;"
         )
-        self.whatsapp_qr_label.hide()
-        layout.addWidget(self.whatsapp_qr_label, 0, Qt.AlignmentFlag.AlignHCenter)
-
-        self.whatsapp_logout_button = QPushButton("Logout / Disconnect")
+        self.whatsapp_logout_button = QPushButton("Disconnect WhatsApp")
         self.whatsapp_logout_button.setStyleSheet(
-            "background-color: #DC2626; color: white; min-height: 42px;"
+            "background-color: #DC2626; color: white; min-height: 42px; max-width: 220px;"
         )
         self.whatsapp_logout_button.clicked.connect(self._logout_whatsapp)
         self.whatsapp_logout_button.hide()
-        layout.addWidget(self.whatsapp_logout_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.whatsapp_refresh_button = QPushButton("Refresh / Generate QR Code")
+        self.whatsapp_refresh_button.setStyleSheet(
+            "background-color: #2563EB; color: white; min-height: 42px; max-width: 260px;"
+        )
+        self.whatsapp_refresh_button.clicked.connect(self._handle_whatsapp_refresh)
+
+        card_layout.addWidget(title)
+        card_layout.addWidget(instructions)
+        card_layout.addWidget(self.whatsapp_status_label)
+        card_layout.addWidget(self.whatsapp_qr_label, 0, Qt.AlignmentFlag.AlignHCenter)
+        card_layout.addWidget(self.whatsapp_refresh_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        card_layout.addWidget(self.whatsapp_logout_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(card, 0, Qt.AlignmentFlag.AlignHCenter)
         layout.addStretch()
         return container
 
@@ -208,38 +296,85 @@ class MessagingWidget(QWidget):
         if self._status_request_pending:
             return
         self._status_request_pending = True
+        self.whatsapp_refresh_button.setEnabled(False)
         self._start_api_request(
-            "http://127.0.0.1:3000/status",
+            whatsapp_bridge_url("status"),
             "GET",
             None,
             self._on_whatsapp_status_response,
         )
 
+    def _connect_whatsapp(self):
+        if self._status_request_pending:
+            return
+        self._status_request_pending = True
+        self.whatsapp_refresh_button.setEnabled(False)
+        self.whatsapp_status_label.setText("Starting WhatsApp connection…")
+        self.whatsapp_qr_label.setPixmap(QPixmap())
+        self.whatsapp_qr_label.setText("Requesting a fresh QR code…")
+        self._start_api_request(
+            whatsapp_bridge_url("connect"),
+            "POST",
+            {},
+            self._on_whatsapp_connect_response,
+        )
+
+    def _handle_whatsapp_refresh(self):
+        self._logged_out_recovery_attempted = False
+        if self._last_whatsapp_status in {"connected", "waiting_for_scan"}:
+            self._refresh_whatsapp_status()
+        else:
+            self._connect_whatsapp()
+
+    def _on_whatsapp_connect_response(self, payload: dict):
+        self._status_request_pending = False
+        self.whatsapp_refresh_button.setEnabled(True)
+        if payload.get("status") == "error":
+            self._on_whatsapp_status_response(payload)
+            return
+
+        self._on_whatsapp_status_response(payload)
+        if payload.get("status") not in {"connected", "waiting_for_scan"}:
+            QTimer.singleShot(1000, self._refresh_whatsapp_status)
+
     def _on_whatsapp_status_response(self, payload: dict):
         self._status_request_pending = False
+        self.whatsapp_refresh_button.setEnabled(True)
         if payload.get("status") == "error":
             self._displayed_whatsapp_qr = ""
-            self.whatsapp_qr_label.clear()
-            self.whatsapp_qr_label.hide()
+            self.whatsapp_qr_label.setPixmap(QPixmap())
+            self.whatsapp_qr_label.setText("WhatsApp connection is unavailable.")
             self.whatsapp_logout_button.hide()
-            self.whatsapp_status_label.setText("Status: Bridge unavailable. Start the WhatsApp bridge.")
+            message = str(payload.get("message") or "The local WhatsApp bridge is not responding.")
+            if payload.get("http_status") == 404:
+                self.whatsapp_status_label.setText(message)
+                self.whatsapp_status_label.setStyleSheet(
+                    "font-size: 14px; font-weight: 600; color: #B45309;"
+                )
+                return
+            self.whatsapp_status_label.setText(
+                f"Bridge unavailable: {message}. Start the WhatsApp bridge, then refresh."
+            )
             self.whatsapp_status_label.setStyleSheet(
                 "font-size: 14px; font-weight: 600; color: #B45309;"
             )
             return
 
         status = payload.get("status", "disconnected")
-        qr_value = payload.get("qr", "")
+        self._last_whatsapp_status = status
+        qr_value = str(payload.get("qr") or "")
         if status == "connected":
             self._displayed_whatsapp_qr = ""
-            self.whatsapp_qr_label.clear()
-            self.whatsapp_qr_label.hide()
+            self._logged_out_recovery_attempted = False
+            self.whatsapp_qr_label.setPixmap(QPixmap())
+            self.whatsapp_qr_label.setText("WhatsApp is connected.\nNo QR code is required.")
             self.whatsapp_status_label.setText("WhatsApp is Connected!")
             self.whatsapp_status_label.setStyleSheet(
                 "font-size: 18px; font-weight: 700; color: #15803D;"
             )
             self.whatsapp_logout_button.show()
         elif status == "waiting_for_scan" and qr_value:
+            self._logged_out_recovery_attempted = False
             self.whatsapp_status_label.setText("Status: Scan this QR code with WhatsApp")
             self.whatsapp_status_label.setStyleSheet(
                 "font-size: 16px; font-weight: 700; color: #1E3A8A;"
@@ -247,44 +382,84 @@ class MessagingWidget(QWidget):
             self.whatsapp_logout_button.hide()
             if qr_value != getattr(self, "_displayed_whatsapp_qr", ""):
                 try:
-                    import qrcode
-                    from PIL.ImageQt import ImageQt
-
-                    qr_image = qrcode.make(qr_value).convert("RGB")
-                    pixmap = QPixmap.fromImage(ImageQt(qr_image))
-                    self.whatsapp_qr_label.setPixmap(
-                        pixmap.scaled(
-                            self.whatsapp_qr_label.size(),
-                            Qt.AspectRatioMode.KeepAspectRatio,
-                            Qt.TransformationMode.SmoothTransformation,
-                        )
+                    frame_size = QSize(
+                        self.whatsapp_qr_label.width() - 8,
+                        self.whatsapp_qr_label.height() - 8,
                     )
+                    pixmap = _create_whatsapp_qr_pixmap(qr_value, frame_size)
+                    self.whatsapp_qr_label.setPixmap(pixmap)
+                    self.whatsapp_qr_label.setText("")
                     self._displayed_whatsapp_qr = qr_value
                 except ImportError:
                     self.whatsapp_status_label.setText(
-                        "Install dependencies: pip install qrcode pillow requests"
+                        "QR rendering is unavailable. Install the project's qrcode and Pillow dependencies."
                     )
                     self.whatsapp_status_label.setStyleSheet(
                         "font-size: 14px; font-weight: 600; color: #B45309;"
                     )
-                    self.whatsapp_qr_label.hide()
+                    self.whatsapp_qr_label.setPixmap(QPixmap())
+                    self.whatsapp_qr_label.setText("QR code could not be generated.")
                     return
-            self.whatsapp_qr_label.show()
+                except Exception as error:
+                    self._displayed_whatsapp_qr = ""
+                    self.whatsapp_qr_label.setPixmap(QPixmap())
+                    self.whatsapp_qr_label.setText("QR code could not be rendered.")
+                    self.whatsapp_status_label.setText(
+                        f"Could not render WhatsApp QR code: {error}"
+                    )
+                    self.whatsapp_status_label.setStyleSheet(
+                        "font-size: 14px; font-weight: 600; color: #B45309;"
+                    )
+                    return
+        elif status == "waiting_for_scan":
+            self.whatsapp_status_label.setText("Waiting for WhatsApp to provide a QR code…")
+            self.whatsapp_status_label.setStyleSheet(
+                "font-size: 15px; font-weight: 600; color: #1E3A8A;"
+            )
+            self.whatsapp_qr_label.setPixmap(QPixmap())
+            self.whatsapp_qr_label.setText("QR code is being generated…")
+            self.whatsapp_logout_button.hide()
         else:
             self._displayed_whatsapp_qr = ""
-            self.whatsapp_qr_label.clear()
-            self.whatsapp_qr_label.hide()
+            self.whatsapp_qr_label.setPixmap(QPixmap())
+            if status == "logged_out":
+                self.whatsapp_qr_label.setText("Session expired. Refresh to create a new QR code.")
+                status_text = "Logged out. Refresh to start a new WhatsApp login."
+                if not self._logged_out_recovery_attempted:
+                    self._logged_out_recovery_attempted = True
+                    QTimer.singleShot(0, self._connect_whatsapp)
+            elif status in {"connecting", "disconnected"}:
+                bridge_error = str(payload.get("error") or "").strip()
+                if bridge_error:
+                    self.whatsapp_qr_label.setText(
+                        "WhatsApp has not provided a QR code yet. Refresh to retry."
+                    )
+                    status_text = f"Connection issue: {bridge_error}"
+                    self.whatsapp_status_label.setStyleSheet(
+                        "font-size: 14px; font-weight: 600; color: #B45309;"
+                    )
+                else:
+                    self.whatsapp_qr_label.setText(
+                        "Connecting to WhatsApp and requesting a QR code…"
+                    )
+                    status_text = f"Status: {status.capitalize()}. Waiting for a QR code."
+            else:
+                self.whatsapp_qr_label.setText("No QR code is available for this connection state.")
+                status_text = f"Status: {str(status).replace('_', ' ').capitalize()}"
             self.whatsapp_logout_button.hide()
-            display_status = str(status).replace("_", " ").capitalize()
-            self.whatsapp_status_label.setText(f"Status: {display_status}")
-            self.whatsapp_status_label.setStyleSheet(
-                "font-size: 16px; font-weight: 600; color: #475569;"
-            )
+            self.whatsapp_status_label.setText(status_text)
+            if not (
+                status in {"connecting", "disconnected"}
+                and str(payload.get("error") or "").strip()
+            ):
+                self.whatsapp_status_label.setStyleSheet(
+                    "font-size: 16px; font-weight: 600; color: #475569;"
+                )
 
     def _logout_whatsapp(self):
         self.whatsapp_logout_button.setEnabled(False)
         self._start_api_request(
-            "http://127.0.0.1:3000/logout",
+            whatsapp_bridge_url("logout"),
             "POST",
             {},
             self._on_whatsapp_logout_response,
@@ -294,8 +469,8 @@ class MessagingWidget(QWidget):
         self.whatsapp_logout_button.setEnabled(True)
         if payload.get("status") == "success":
             self._displayed_whatsapp_qr = ""
-            self.whatsapp_qr_label.clear()
-            self.whatsapp_qr_label.hide()
+            self.whatsapp_qr_label.setPixmap(QPixmap())
+            self.whatsapp_qr_label.setText("Disconnected. Refresh to generate a new QR code.")
             self.whatsapp_logout_button.hide()
             self.whatsapp_status_label.setText("Status: Disconnected; session cleared.")
             self.whatsapp_status_label.setStyleSheet(
@@ -893,7 +1068,7 @@ class MessagingWidget(QWidget):
                 )
 
         self._start_api_request(
-            "http://127.0.0.1:3000/send-pdf",
+            whatsapp_bridge_url("send-pdf"),
             "POST",
             {
                 "number": phone,
@@ -1088,7 +1263,7 @@ class MessagingWidget(QWidget):
                 )
 
         self._start_api_request(
-            "http://127.0.0.1:3000/send-message",
+            whatsapp_bridge_url("send-message"),
             "POST",
             {"number": phone, "message": message},
             handle_response,

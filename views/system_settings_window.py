@@ -14,6 +14,7 @@ from PySide6.QtGui import QFont, QIcon
 from utils.db_path_resolver import get_resource_path, get_db_connection
 from utils.theme_manager import apply_theme, save_theme_preference
 from services.ai_base_service import attach_db_settings, get_gemini_model_candidates
+from utils.khata_reminders import DEFAULT_KHATA_REMINDER_TEMPLATE, setting_is_enabled
 
 try:
     from google import genai
@@ -92,6 +93,12 @@ class SystemSettingsWindow(QWidget):
         "theme": "Dark Theme",
         "gemini_api_key": "",
         "gemini_active_model": "gemini-3.7-flash",
+        "enable_voice_item_add": False,
+        "default_billing_mode": "Retail",
+        "send_bill_message_on_checkout": False,
+        "auto_khata_reminder_enabled": False,
+        "default_khata_reminder_days": 7,
+        "khata_reminder_template": DEFAULT_KHATA_REMINDER_TEMPLATE,
     }
 
     def __init__(self, parent=None, db_manager=None, branding_callback=None):
@@ -118,6 +125,7 @@ class SystemSettingsWindow(QWidget):
         self.tabs.addTab(self._create_rules_tab(), "Sales, Tax & Stock Rules")
         self.tabs.addTab(self._create_backup_tab(), "Database & Backup")
         self.tabs.addTab(self._create_ai_tab(), "AI Settings")
+        self.tabs.addTab(self._create_additional_settings_tab(), "Additional Settings")
         self.tabs.addTab(self._create_appearance_tab(), "Appearance")
         
         # Action buttons
@@ -363,6 +371,69 @@ class SystemSettingsWindow(QWidget):
         layout.addStretch()
         return widget
 
+    def _create_additional_settings_tab(self):
+        """Create sales preferences and automated Khata reminder settings."""
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(14)
+
+        sales_group = QGroupBox("Sales Counter")
+        sales_layout = QFormLayout(sales_group)
+        self.default_billing_mode_combo = QComboBox()
+        self.default_billing_mode_combo.addItems(["Retail", "Wholesale"])
+        self.enable_voice_item_add_check = QCheckBox(
+            "Enable AI Voice Item Add in the Sales Counter"
+        )
+        self.send_bill_message_on_checkout_check = QCheckBox(
+            "Send bill message to customer on checkout"
+        )
+        sales_layout.addRow("Default Pricing Mode:", self.default_billing_mode_combo)
+        sales_layout.addRow(self.enable_voice_item_add_check)
+        sales_layout.addRow(self.send_bill_message_on_checkout_check)
+
+        help_label = QLabel(
+            "When enabled, the Sales Counter shows a voice-order control. "
+            "Checkout messages are queued only when a valid customer phone number is available."
+        )
+        help_label.setWordWrap(True)
+        help_label.setStyleSheet("color: #475569; font-weight: 400;")
+        layout.addWidget(sales_group)
+        layout.addWidget(help_label)
+
+        khata_group = QGroupBox("Auto WhatsApp Khata Reminders")
+        khata_layout = QFormLayout(khata_group)
+        self.auto_khata_reminder_enabled_check = QCheckBox(
+            "Enable automatic WhatsApp reminders for eligible Khata customers"
+        )
+        self.default_khata_reminder_days_spinbox = QSpinBox()
+        self.default_khata_reminder_days_spinbox.setRange(1, 90)
+        self.default_khata_reminder_days_spinbox.setSuffix(" days")
+        self.khata_reminder_template_input = QTextEdit()
+        self.khata_reminder_template_input.setFixedHeight(110)
+        self.khata_reminder_template_input.setPlaceholderText(
+            "Use {customer_name}, {balance}, and {shop_name}"
+        )
+        khata_layout.addRow(self.auto_khata_reminder_enabled_check)
+        khata_layout.addRow(
+            "Default reminder interval:",
+            self.default_khata_reminder_days_spinbox,
+        )
+        khata_layout.addRow(
+            "Message template:",
+            self.khata_reminder_template_input,
+        )
+        template_help = QLabel(
+            "Per-customer reminders are off by default. Customers can opt in and "
+            "optionally override this interval in their Khata account."
+        )
+        template_help.setWordWrap(True)
+        template_help.setStyleSheet("color: #475569; font-weight: 400;")
+        khata_layout.addRow(template_help)
+        layout.addWidget(khata_group)
+        layout.addStretch()
+        return widget
+
     def _open_thermal_designer(self):
         """Open the live thermal receipt designer from the printer settings section."""
         try:
@@ -528,6 +599,12 @@ class SystemSettingsWindow(QWidget):
             "theme": self.theme_combo.currentText(),
             "gemini_api_key": self.txt_gemini_key.text().strip() if hasattr(self, "txt_gemini_key") else "",
             "gemini_active_model": self._active_model_name() if hasattr(self, "_active_model_name") else "gemini-3.7-flash",
+            "enable_voice_item_add": self.enable_voice_item_add_check.isChecked(),
+            "default_billing_mode": self.default_billing_mode_combo.currentText(),
+            "send_bill_message_on_checkout": self.send_bill_message_on_checkout_check.isChecked(),
+            "auto_khata_reminder_enabled": self.auto_khata_reminder_enabled_check.isChecked(),
+            "default_khata_reminder_days": self.default_khata_reminder_days_spinbox.value(),
+            "khata_reminder_template": self.khata_reminder_template_input.toPlainText().strip(),
         }
 
     def _active_model_name(self):
@@ -567,12 +644,34 @@ class SystemSettingsWindow(QWidget):
         self.backup_path_input.setText(settings["backup_path"])
         self.backup_frequency_combo.setCurrentText(settings["backup_frequency"])
         self.theme_combo.setCurrentText(settings.get("theme", "Dark Theme"))
+        self.enable_voice_item_add_check.setChecked(
+            bool(settings.get("enable_voice_item_add", False))
+        )
+        self.default_billing_mode_combo.setCurrentText(
+            str(settings.get("default_billing_mode") or "Retail")
+        )
+        self.send_bill_message_on_checkout_check.setChecked(
+            bool(settings.get("send_bill_message_on_checkout", False))
+        )
+        self.auto_khata_reminder_enabled_check.setChecked(
+            setting_is_enabled(settings.get("auto_khata_reminder_enabled", False))
+        )
+        try:
+            reminder_days = int(settings.get("default_khata_reminder_days", 7))
+        except (TypeError, ValueError):
+            reminder_days = 7
+        self.default_khata_reminder_days_spinbox.setValue(
+            min(90, max(1, reminder_days))
+        )
+        self.khata_reminder_template_input.setPlainText(
+            str(settings.get("khata_reminder_template") or DEFAULT_KHATA_REMINDER_TEMPLATE)
+        )
 
         if hasattr(self, "txt_gemini_key"):
             self.txt_gemini_key.setText(settings.get("gemini_api_key", ""))
 
     def _load_settings(self):
-        """Loads settings from config.json, then overlays the Gemini key from SQLite."""
+        """Load config.json settings and overlay shared preferences from SQLite."""
         try:
             if self.CONFIG_FILE.exists():
                 with open(self.CONFIG_FILE, 'r', encoding='utf-8') as f:
@@ -595,14 +694,43 @@ class SystemSettingsWindow(QWidget):
                 owns_db = db is None
                 if db is None:
                     from utils.db_path_resolver import get_db_connection
-                    from services.ai_base_service import attach_db_settings
-                    db = attach_db_settings(get_db_connection())
+                    from database.db_manager import DatabaseManager
+                    db = DatabaseManager(get_db_connection())
+                elif not hasattr(db, "get_setting"):
+                    from database.db_manager import DatabaseManager
+                    db = DatabaseManager(db)
                 settings["shop_name"] = db.get_setting("shop_name", settings.get("shop_name", "Business Name"))
                 settings["branch_name"] = db.get_setting("shop_city", settings.get("branch_name", "LALAMUSA"))
                 settings["phone_numbers"] = db.get_setting("phone_number", settings.get("phone_numbers", ""))
                 settings["receipt_footer"] = db.get_setting("receipt_footer", settings.get("receipt_footer", ""))
                 settings["gemini_api_key"] = db.get_setting("gemini_api_key", settings.get("gemini_api_key", ""))
                 settings["gemini_active_model"] = db.get_setting("gemini_active_model", settings.get("gemini_active_model", "gemini-3.7-flash"))
+                settings["enable_voice_item_add"] = db.get_setting(
+                    "enable_voice_item_add",
+                    str(settings.get("enable_voice_item_add", False)).lower(),
+                ).strip().lower() in {"1", "true", "yes", "on"}
+                settings["default_billing_mode"] = db.get_setting(
+                    "default_billing_mode",
+                    settings.get("default_billing_mode", "Retail"),
+                )
+                settings["send_bill_message_on_checkout"] = db.get_setting(
+                    "send_bill_message_on_checkout",
+                    str(settings.get("send_bill_message_on_checkout", False)).lower(),
+                ).strip().lower() in {"1", "true", "yes", "on"}
+                settings["auto_khata_reminder_enabled"] = setting_is_enabled(
+                    db.get_setting(
+                        "auto_khata_reminder_enabled",
+                        str(settings.get("auto_khata_reminder_enabled", False)).lower(),
+                    )
+                )
+                settings["default_khata_reminder_days"] = db.get_setting(
+                    "default_khata_reminder_days",
+                    str(settings.get("default_khata_reminder_days", 7)),
+                )
+                settings["khata_reminder_template"] = db.get_setting(
+                    "khata_reminder_template",
+                    settings.get("khata_reminder_template", DEFAULT_KHATA_REMINDER_TEMPLATE),
+                )
                 if owns_db:
                     db.connection.close()
             except Exception:
@@ -620,13 +748,16 @@ class SystemSettingsWindow(QWidget):
             with open(self.CONFIG_FILE, 'w', encoding='utf-8') as f:
                 json.dump(current_settings, f, indent=4)
 
+            db = self.db
+            owns_db = db is None
             try:
-                db = self.db
-                owns_db = db is None
                 if db is None:
                     from utils.db_path_resolver import get_db_connection
                     from database.db_manager import DatabaseManager
                     db = DatabaseManager(get_db_connection())
+                elif not hasattr(db, "set_setting"):
+                    from database.db_manager import DatabaseManager
+                    db = DatabaseManager(db)
                 db.set_setting("thermal_printer_name", current_settings["thermal_printer_name"])
                 db.set_setting("shop_name", current_settings["shop_name"])
                 db.set_setting("shop_city", current_settings["branch_name"])
@@ -636,10 +767,40 @@ class SystemSettingsWindow(QWidget):
                     db.set_setting("gemini_api_key", current_settings["gemini_api_key"])
                 if "gemini_active_model" in current_settings:
                     db.set_setting("gemini_active_model", current_settings["gemini_active_model"])
-                if owns_db:
+                db.set_setting(
+                    "enable_voice_item_add",
+                    str(current_settings["enable_voice_item_add"]).lower(),
+                )
+                db.set_setting(
+                    "default_billing_mode",
+                    current_settings["default_billing_mode"],
+                )
+                db.set_setting(
+                    "send_bill_message_on_checkout",
+                    str(current_settings["send_bill_message_on_checkout"]).lower(),
+                )
+                db.set_setting(
+                    "auto_khata_reminder_enabled",
+                    str(current_settings["auto_khata_reminder_enabled"]).lower(),
+                )
+                db.set_setting(
+                    "default_khata_reminder_days",
+                    str(current_settings["default_khata_reminder_days"]),
+                )
+                db.set_setting(
+                    "khata_reminder_template",
+                    current_settings["khata_reminder_template"],
+                )
+            except Exception as error:
+                QMessageBox.critical(
+                    self,
+                    "Database Settings Error",
+                    f"Settings were written to config.json, but could not be saved to SQLite:\n{error}",
+                )
+                return
+            finally:
+                if owns_db and db is not None:
                     db.connection.close()
-            except Exception:
-                pass
 
             QMessageBox.information(self, "Success", "All settings have been saved successfully.")
             self.settings_saved.emit()

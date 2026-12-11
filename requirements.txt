@@ -67,6 +67,7 @@ python-dateutil==2.9.0.post0
 pyttsx3==2.99
 pywin32==312
 pywin32-ctypes==0.2.3
+qrcode[pil]==8.2
 requests==2.34.2
 setuptools==84.0.0
 shiboken6==6.11.1

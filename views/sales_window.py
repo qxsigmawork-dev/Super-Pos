@@ -314,6 +314,13 @@ class SalesWindow(QWidget):
         self.whatsapp_message_queue = MessageQueueManager(self)
         self.db_manager.ensure_customer_balance_columns()
         threading.Thread(target=self.db_manager.get_voice_catalog_context, daemon=True).start()
+        self.voice_item_add_enabled = self._setting_enabled("enable_voice_item_add")
+        self.send_bill_message_on_checkout = self._setting_enabled(
+            "send_bill_message_on_checkout"
+        )
+        self.default_billing_mode = self.db.get_setting(
+            "default_billing_mode", "Retail"
+        ).strip().title()
         self._editing_cart = False
         self.voice_thread = None
         self.voice_worker = None
@@ -356,7 +363,8 @@ class SalesWindow(QWidget):
     
     def _apply_default_bill_state(self) -> None:
         """Reset the sales form to the default billing state for a new bill."""
-        self.retail_radio.setChecked(True)
+        self.wholesale_radio.setChecked(self.default_billing_mode == "Wholesale")
+        self.retail_radio.setChecked(self.default_billing_mode != "Wholesale")
         self.customer_type_combo.blockSignals(True)
         self.customer_type_combo.setCurrentIndex(0)
         self.customer_type_combo.blockSignals(False)
@@ -370,6 +378,26 @@ class SalesWindow(QWidget):
         self._customer_type_changed(0)
         self._refresh_khata_warning()
         self.update_totals()
+
+    def _setting_enabled(self, key: str) -> bool:
+        value = self.db.get_setting(key, "false")
+        return str(value).strip().casefold() in {"1", "true", "yes", "on"}
+
+    def refresh_runtime_settings(self) -> None:
+        """Apply operational preferences changed while this counter is open."""
+        self.voice_item_add_enabled = self._setting_enabled("enable_voice_item_add")
+        self.send_bill_message_on_checkout = self._setting_enabled(
+            "send_bill_message_on_checkout"
+        )
+        mode = self.db.get_setting("default_billing_mode", "Retail").strip().title()
+        self.default_billing_mode = mode if mode in {"Retail", "Wholesale"} else "Retail"
+        if hasattr(self, "btn_voice_order"):
+            self.btn_voice_order.setVisible(self.voice_item_add_enabled)
+            self.voice_status_label.setVisible(self.voice_item_add_enabled)
+            self.voice_action.setEnabled(self.voice_item_add_enabled)
+        if hasattr(self, "cart") and self.cart.rowCount() == 0:
+            self.wholesale_radio.setChecked(self.default_billing_mode == "Wholesale")
+            self.retail_radio.setChecked(self.default_billing_mode != "Wholesale")
 
     def _create_shortcut(self, key: Qt.Key, slot) -> QAction:
         """Create a keyboard shortcut action."""
@@ -699,11 +727,13 @@ class SalesWindow(QWidget):
         self.search_input = QLineEdit(); self.search_input.setPlaceholderText("Search item by name or barcode…")
         self.search_input.textChanged.connect(self._on_search_text_changed)
         self.search_results = QComboBox(); self.search_results.setMinimumWidth(260); self.search_results.activated.connect(self.add_selected_search_item)
-        self.btn_voice_order = QPushButton("🎙️ Voice Order (F5)")
+        self.btn_voice_order = QPushButton("🎙️ AI Voice Item Add (F5)")
         self.btn_voice_order.setCheckable(True)
         self.btn_voice_order.clicked.connect(self.toggle_voice_listening)
+        self.btn_voice_order.setVisible(self.voice_item_add_enabled)
         self.voice_status_label = QLabel("")
         self.voice_status_label.setStyleSheet("color: #2563EB; font-weight: 700;")
+        self.voice_status_label.setVisible(self.voice_item_add_enabled)
         self.voice_meter = QProgressBar()
         self.voice_meter.setRange(0, 100)
         self.voice_meter.setValue(0)
@@ -751,10 +781,10 @@ class SalesWindow(QWidget):
         customer_layout.addWidget(self.customer_type_combo); customer_layout.addWidget(self.walk_in_name_input); customer_layout.addWidget(self.khata_customer_combo); customer_layout.addWidget(self.lbl_khata_warning)
         customer_layout.addWidget(QLabel("PHONE NUMBER")); customer_layout.addWidget(self.customer_phone_input)
         grid.addWidget(QLabel("FAST BARCODE"), 0, 0); grid.addWidget(self.barcode_input, 1, 0)
-        grid.addWidget(QLabel("SMART LIVE SEARCH"), 0, 1); grid.addWidget(self.search_input, 1, 1); grid.addWidget(self.search_results, 1, 2); grid.addWidget(self.btn_voice_order, 1, 3); grid.addWidget(self.voice_meter, 1, 4); grid.addWidget(self.voice_status_label, 0, 3, 1, 2)
+        grid.addWidget(QLabel("SMART LIVE SEARCH"), 0, 1); grid.addWidget(self.search_input, 1, 1); grid.addWidget(self.search_results, 1, 2)
         modes = QHBoxLayout(); modes.addWidget(self.retail_radio); modes.addWidget(self.wholesale_radio); modes.addStretch()
-        grid.addWidget(QLabel("BILLING MODE"), 0, 5); grid.addLayout(modes, 1, 5)
-        grid.addWidget(QLabel("CUSTOMER / KHATA"), 0, 6); grid.addLayout(customer_layout, 1, 6)
+        grid.addWidget(QLabel("BILLING MODE"), 0, 3); grid.addLayout(modes, 1, 3)
+        grid.addWidget(QLabel("CUSTOMER / KHATA"), 0, 4); grid.addLayout(customer_layout, 1, 4)
         root.addWidget(controls)
 
         toolbar = QHBoxLayout(); remove = QPushButton("Remove Selected Row"); remove.setObjectName("danger"); remove.clicked.connect(self.remove_selected_cart_item)
@@ -762,6 +792,12 @@ class SalesWindow(QWidget):
         self.btn_hold_bill = QPushButton("💾 Hold Bill (F6)"); self.btn_hold_bill.clicked.connect(self.hold_bill)
         self.btn_held_bills = QPushButton("📋 Held Bills (0)"); self.btn_held_bills.clicked.connect(self.show_held_bills_dialog)
         toolbar.addWidget(remove); toolbar.addWidget(custom_item); toolbar.addWidget(self.btn_hold_bill); toolbar.addWidget(self.btn_held_bills); toolbar.addStretch(); root.addLayout(toolbar)
+        voice_controls = QHBoxLayout()
+        voice_controls.addWidget(self.btn_voice_order)
+        voice_controls.addWidget(self.voice_meter)
+        voice_controls.addWidget(self.voice_status_label)
+        voice_controls.addStretch()
+        toolbar.insertLayout(4, voice_controls)
         self.voice_badge = QFrame()
         self.voice_badge.setObjectName("voice_badge")
         self.voice_badge.setStyleSheet(self._voice_badge_style(False))
@@ -814,7 +850,9 @@ class SalesWindow(QWidget):
         self.addAction(self._create_shortcut(Qt.Key.Key_F7, self.show_held_bills_dialog))
         self.addAction(self._create_shortcut_sequence("Ctrl+Return", self._checkout_thermal))
         self.addAction(self._create_shortcut_sequence("Ctrl+Enter", self._checkout_thermal))
-        self.addAction(self._create_shortcut_sequence("F5", self.toggle_voice_listening))
+        self.voice_action = self._create_shortcut_sequence("F5", self.toggle_voice_listening)
+        self.voice_action.setEnabled(self.voice_item_add_enabled)
+        self.addAction(self.voice_action)
         self.shortcut_print_a5 = QShortcut(QKeySequence("Ctrl+P"), self)
         self.shortcut_print_a5.activated.connect(self._checkout_a5)
         self.shortcut_search_by_name = QShortcut(QKeySequence("Ctrl+S"), self)
@@ -944,7 +982,7 @@ class SalesWindow(QWidget):
         self.voice_pulse_timer.stop()
         self.btn_voice_order.setStyleSheet("")
         self.btn_voice_order.setChecked(False)
-        self.btn_voice_order.setText("🎙️ Voice Order (F5)")
+        self.btn_voice_order.setText("🎙️ AI Voice Item Add (F5)")
         self.btn_voice_order.setEnabled(True)
         self.voice_status_label.setStyleSheet("color: #2563EB; font-weight: 700;")  # Reset to default blue
         self.voice_meter.setValue(0)
@@ -2062,15 +2100,6 @@ class SalesWindow(QWidget):
         entered_phone = self.customer_phone_input.text().strip()
         if entered_phone:
             customer_phone = entered_phone
-            self._dispatch_checkout_whatsapp_text(
-                customer_phone=entered_phone,
-                bill_number=invoice,
-                customer_name=customer_name,
-                total_amount=net,
-                paid_amount=paid_amount,
-                checkout_timestamp=timestamp,
-                is_khata_customer=khata,
-            )
         
         # --- Hardware Interactions ---
         if not khata and print_format == "thermal":
@@ -2088,6 +2117,17 @@ class SalesWindow(QWidget):
                 customer_phone = customer_row["phone"] if customer_row else None
             new_khata_balance = self.db_manager.get_customer_real_balance(customer_id)
         total_khata_due = previous_khata + net - paid_amount if khata else 0.0
+
+        if self.send_bill_message_on_checkout and customer_phone:
+            self._dispatch_checkout_whatsapp_text(
+                customer_phone=customer_phone,
+                bill_number=invoice,
+                customer_name=customer_name,
+                total_amount=net,
+                paid_amount=paid_amount,
+                checkout_timestamp=timestamp,
+                is_khata_customer=khata,
+            )
 
         self.print_invoice(
             invoice,
