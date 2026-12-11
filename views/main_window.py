@@ -40,6 +40,12 @@ from views.ledger_dialog import LedgerDialog
 from views.dahua_camera_widget import DahuaCameraWidget
 from services.voice_service import VoiceCommandThread
 from services.khata_reminder_service import KhataReminderScheduler
+from utils.module_permissions import (
+    DASHBOARD_LABEL_PERMISSIONS,
+    LAUNCH_KEY_PERMISSIONS,
+    ensure_user_permissions_schema,
+    has_module_permission,
+)
 from utils.ai_agent import SuperPOSAgent
 from utils.floating_avatar import AssistantCommandThread, AssistantSpeechThread, FloatingAvatar
 
@@ -64,6 +70,7 @@ class MainDashboardView(QWidget):
         self.setObjectName("LaunchDashboard")
         self.user_info = user_info or {"display_name": "Not signed in", "role": "Unknown"}
         self.db = db_manager or DatabaseManager(sqlite3.connect(str(DB_PATH)))
+        ensure_user_permissions_schema(self.db.connection)
         logged_in_username = self.user_info.get("username") or self.user_info.get("display_name", "")
         self.ai_agent = SuperPOSAgent(
             db_manager=self.db,
@@ -732,6 +739,15 @@ class MainDashboardView(QWidget):
         outlive its C++ QWidget, so retaining and re-showing it is a common
         source of ``RuntimeError: Internal C++ object already deleted``.
         """
+        permission_key = LAUNCH_KEY_PERMISSIONS.get(key)
+        if permission_key is None:
+            LOG.error("No dashboard permission mapping exists for route %s", key)
+            self._deny_module_access(key.replace("_", " ").title())
+            return None
+        if not self._has_module_permission(permission_key):
+            self._deny_module_access(permission_key.replace("_", " ").title())
+            return None
+
         old_window = self.active_windows.pop(key, None)
         if self._is_valid_qt_object(old_window):
             try:
@@ -818,8 +834,13 @@ class MainDashboardView(QWidget):
             maximized=True,
         )
     def open_messaging(self):
-        db = sqlite3.connect(str(DB_PATH)) if DB_PATH else None
-        return self._launch_fresh("messaging", lambda: MessagingWidget(db=db, parent=self))
+        return self._launch_fresh(
+            "messaging",
+            lambda: MessagingWidget(
+                db=sqlite3.connect(str(DB_PATH)) if DB_PATH else None,
+                parent=self,
+            ),
+        )
 
     def _is_valid_qt_object(self, obj) -> bool:
         """Checks if a Qt object is still valid and has not been deleted.
@@ -834,6 +855,27 @@ class MainDashboardView(QWidget):
             return True
         except RuntimeError:
             return False
+
+    def _has_module_permission(self, permission_key: str) -> bool:
+        try:
+            return has_module_permission(
+                self.db.connection,
+                self.user_info.get("id"),
+                permission_key,
+            )
+        except sqlite3.Error:
+            LOG.exception(
+                "Could not verify dashboard permission %s",
+                permission_key,
+            )
+            return False
+
+    def _deny_module_access(self, module_label: str) -> None:
+        QMessageBox.warning(
+            self,
+            "Access Denied",
+            f"Your account does not have permission to access {module_label}.",
+        )
 
     def _close_active_windows(self):
         for window in list(self.active_windows.values()):
@@ -854,6 +896,9 @@ class MainDashboardView(QWidget):
         self.active_windows.clear()
 
     def _handle_close_session_shutdown(self):
+        if not self._has_module_permission("close_session"):
+            self._deny_module_access("Close Session")
+            return
         if hasattr(self, "stats_timer") and self.stats_timer.isActive():
             self.stats_timer.stop()
         self._perform_auto_backup()
@@ -893,20 +938,24 @@ class MainDashboardView(QWidget):
             LOG.exception("Auto-backup failed")
 
     def apply_role(self) -> None:
-        display_name = self.user_info.get("display_name", "Unknown"); role = self.user_info.get("role", "Unknown")
+        display_name = self.user_info.get("display_name", "Unknown")
         if self._is_valid_qt_object(self.login_status):
             self.login_status.setText(f"Login user : {display_name.upper()}")
         
-        is_cashier = (role == "Cashier")
-        allowed_for_cashier = {"SALES COUNTER", "STOCK MANAGER", "CLOSE SESSION", "LEDGER"}
-        
         for label, button in self.module_buttons.items():
             if self._is_valid_qt_object(button):
-                permitted = not is_cashier or label in allowed_for_cashier
+                permission_key = DASHBOARD_LABEL_PERMISSIONS.get(label)
+                permitted = bool(
+                    permission_key
+                    and self._has_module_permission(permission_key)
+                )
                 button.setVisible(permitted)
                 button.setEnabled(permitted)
         if self._is_valid_qt_object(self.stats_panel):
-            self.stats_panel.setVisible(not is_cashier)
+            self.stats_panel.setVisible(
+                self._has_module_permission("cash_flow")
+                or self._has_module_permission("performance_reports")
+            )
             QTimer.singleShot(0, self._position_assistant_footer)
 
 # --- Main Application Window Shell ---
@@ -944,9 +993,7 @@ class MainWindow(QMainWindow):
         self.dashboard_widget.ai_agent.ui_action_requested.connect(self._handle_ui_action)
 
         self.btn_messaging = self.dashboard_widget.module_buttons["MESSAGING"]
-        self.btn_messaging.clicked.connect(
-            lambda: self.stacked_widget.setCurrentWidget(self.messaging_widget)
-        )
+        self.btn_messaging.clicked.connect(self.open_messaging)
         self.messaging_widget.back_requested.connect(
             lambda: self.stacked_widget.setCurrentWidget(self.dashboard_widget)
         )
@@ -973,6 +1020,12 @@ class MainWindow(QMainWindow):
             shortcut = QShortcut(QKeySequence(key_sequence), self)
             shortcut.activated.connect(action)
             self._global_shortcuts[key_sequence] = shortcut
+
+    def open_messaging(self) -> None:
+        if not self.dashboard_widget._has_module_permission("messaging"):
+            self.dashboard_widget._deny_module_access("Messaging / WhatsApp")
+            return
+        self.stacked_widget.setCurrentWidget(self.messaging_widget)
 
     def _refresh_ui_registry(self) -> None:
         controls = {id(button): button for button in self.findChildren(QPushButton)}

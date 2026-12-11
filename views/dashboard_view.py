@@ -1,5 +1,7 @@
 """Clean neon dashboard interface retained as the starting UI."""
 from pathlib import Path
+import logging
+import sqlite3
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QIcon
@@ -23,6 +25,14 @@ from views.backup_window import BackupWindow
 from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
 from database.db_manager import get_shop_metadata
+from utils.module_permissions import (
+    DASHBOARD_LABEL_PERMISSIONS,
+    ensure_user_permissions_schema,
+    get_user_permissions,
+    has_module_permission_in_database,
+)
+
+LOG = logging.getLogger(__name__)
 
 
 class DashboardView(QWidget):
@@ -30,6 +40,15 @@ class DashboardView(QWidget):
         super().__init__()
         self.setObjectName("LaunchDashboard")
         self.user_info = user_info or {"display_name": "Not signed in", "role": "Unknown"}
+        self._module_permissions = frozenset()
+        try:
+            with sqlite3.connect(str(DB_PATH)) as connection:
+                ensure_user_permissions_schema(connection)
+                self._module_permissions = get_user_permissions(
+                    connection, self.user_info.get("id")
+                )
+        except sqlite3.Error:
+            LOG.exception("Could not load legacy dashboard permissions")
         self.branding = get_shop_metadata()
         self.setStyleSheet("""
             QWidget#LaunchDashboard { background:#F8FAFC; }
@@ -110,26 +129,48 @@ class DashboardView(QWidget):
         self.apply_role()
 
     def apply_role(self) -> None:
-        """Apply session identity and hide non-operational modules for cashiers."""
+        """Show only modules granted to the authenticated user."""
         display_name = self.user_info.get("display_name", "Unknown")
         role = self.user_info.get("role", "Unknown")
         
         self.login_status.setText(f"Logged in as: {role} ({display_name})")
-        
-        is_cashier = (role == "Cashier")
-        # Cashiers should also be able to close their own session
-        allowed_for_cashier = {"SALES COUNTER", "STOCK MANAGER", "CLOSE SESSION"}
-        
         for label, button in self.module_buttons.items():
-            permitted = not is_cashier or label in allowed_for_cashier
+            permission_key = DASHBOARD_LABEL_PERMISSIONS.get(label)
+            permitted = bool(
+                permission_key
+                and permission_key in self._module_permissions
+            )
             button.setVisible(permitted)
             button.setEnabled(permitted)
-        self.stats_panel.setVisible(not is_cashier)
+        self.stats_panel.setVisible(
+            "cash_flow" in self._module_permissions
+            or "performance_reports" in self._module_permissions
+        )
+
+    def _authorize_module(self, permission_key: str) -> bool:
+        try:
+            allowed = has_module_permission_in_database(
+                DB_PATH,
+                self.user_info.get("id"),
+                permission_key,
+            )
+        except sqlite3.Error:
+            LOG.exception("Could not verify access to module %s", permission_key)
+            allowed = False
+        if not allowed:
+            QMessageBox.warning(
+                self,
+                "Access Denied",
+                "Your account does not have permission to open this module.",
+            )
+        return allowed
 
     def open_sales_counter(self):
         """Open (or bring forward) the working sales/billing counter."""
+        if not self._authorize_module("sales_counter"):
+            return
         if self.sales_window is None:
-            self.sales_window = SalesWindow()
+            self.sales_window = SalesWindow(user_info=self.user_info)
             self.sales_window.destroyed.connect(lambda: setattr(self, "sales_window", None))
         self.sales_window.showMaximized()
         self.sales_window.raise_()
@@ -137,6 +178,8 @@ class DashboardView(QWidget):
 
     def open_inventory_manager(self):
         """Open (or bring forward) the stock manager in the existing Qt app."""
+        if not self._authorize_module("stock_manager"):
+            return
         if self.inventory_window is None:
             self.inventory_window = InventoryWindow()
             self.inventory_window.destroyed.connect(
@@ -148,6 +191,8 @@ class DashboardView(QWidget):
 
     def open_customer_accounts(self):
         """Open the customer directory and advanced ledger module."""
+        if not self._authorize_module("customer_ledger"):
+            return
         if self.customer_window is None:
             self.customer_window = CustomerWindow()
             self.customer_window.destroyed.connect(
@@ -159,6 +204,8 @@ class DashboardView(QWidget):
 
     def open_expense_tracker(self):
         """Open the expense tracking and daily cash register module."""
+        if not self._authorize_module("expense_tracker"):
+            return
         if self.expense_window is None:
             self.expense_window = ExpenseWindow()
             self.expense_window.destroyed.connect(
@@ -170,6 +217,8 @@ class DashboardView(QWidget):
 
     def open_reports_window(self):
         """Open the reports, analytics, and backup module."""
+        if not self._authorize_module("performance_reports"):
+            return
         if self.reports_window is None:
             self.reports_window = ReportsWindow()
             self.reports_window.destroyed.connect(
@@ -182,6 +231,8 @@ class DashboardView(QWidget):
 
     def open_barcode_generator(self):
         """Open the custom barcode generator dialog."""
+        if not self._authorize_module("barcode_generator"):
+            return
         barcode_dialog = BarcodeGeneratorDialog(self)
         barcode_dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         barcode_dialog.show()
@@ -190,6 +241,8 @@ class DashboardView(QWidget):
         
     def open_backup_window(self):
         """Open the dedicated backup and restore window."""
+        if not self._authorize_module("backup"):
+            return
         if self.backup_window is None:
             self.backup_window = BackupWindow(parent=self)
             self.backup_window.destroyed.connect(
@@ -201,6 +254,8 @@ class DashboardView(QWidget):
 
     def open_user_management(self):
         """Open the user management module."""
+        if not self._authorize_module("user_management"):
+            return
         if self.user_management_window is None:
             self.user_management_window = UserManagementWindow(user_info=self.user_info)
             self.user_management_window.destroyed.connect(
@@ -212,6 +267,8 @@ class DashboardView(QWidget):
 
     def open_system_settings(self):
         """Open the system settings module."""
+        if not self._authorize_module("system_settings"):
+            return
         if self.system_settings_window is None:
             self.system_settings_window = SystemSettingsWindow()
             self.system_settings_window.destroyed.connect(
@@ -223,6 +280,8 @@ class DashboardView(QWidget):
 
     def open_db_config(self):
         """Open the database configuration module."""
+        if not self._authorize_module("db_config"):
+            return
         if self.db_config_window is None:
             self.db_config_window = DbConfigWindow()
             self.db_config_window.destroyed.connect(
@@ -234,6 +293,8 @@ class DashboardView(QWidget):
 
     def open_messaging(self):
         """Open the messaging and WhatsApp module."""
+        if not self._authorize_module("messaging"):
+            return
         if self.messaging_window is None:
             self.messaging_window = MessagingWindow()
             self.messaging_window.destroyed.connect(
@@ -245,6 +306,11 @@ class DashboardView(QWidget):
 
     def open_cashflow_window(self):
         """Open the cashflow and session management module."""
+        if not self._authorize_module("cash_flow"):
+            return None
+        return self._show_cashflow_window()
+
+    def _show_cashflow_window(self):
         if self.cashflow_window is None:
             user_name = self.user_info.get("display_name", "Unknown")
             self.cashflow_window = CashflowWindow(user_name=user_name)
@@ -261,7 +327,9 @@ class DashboardView(QWidget):
         Manages the simplified process of closing a session. It opens the
         cashflow window and, upon its closure, backs up and exits.
         """
-        cashflow_win = self.open_cashflow_window()
+        if not self._authorize_module("close_session"):
+            return
+        cashflow_win = self._show_cashflow_window()
         
         # When the cashflow window is closed, immediately back up and exit.
         def on_cashflow_closed():
@@ -296,6 +364,8 @@ class DashboardView(QWidget):
 
     def open_supplier_window(self):
         """Open the supplier accounts and ledger module."""
+        if not self._authorize_module("supplier_khata"):
+            return
         if self.supplier_window is None:
             self.supplier_window = SupplierWindow()
             self.supplier_window.destroyed.connect(

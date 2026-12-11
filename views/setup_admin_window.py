@@ -1,4 +1,3 @@
-import hashlib
 import os
 import sqlite3
 from pathlib import Path
@@ -20,6 +19,11 @@ from PySide6.QtWidgets import (
 
 from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
+from utils.module_permissions import (
+    ensure_user_permissions_schema,
+    default_permissions_for_role,
+)
+from services.user_service import UserService
 
 
 def ensure_users_table(db: str | Path | sqlite3.Connection | None = None) -> None:
@@ -47,6 +51,7 @@ def ensure_users_table(db: str | Path | sqlite3.Connection | None = None) -> Non
                 view_profit_reports INTEGER DEFAULT 0
             )
         """)
+        ensure_user_permissions_schema(conn)
         conn.commit()
         if should_close:
             conn.close()
@@ -297,43 +302,19 @@ class SetupAdminWindow(QWidget):
             self.password_input.setFocus()
             return
 
-        password_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
-
         try:
-            with sqlite3.connect(self.database_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    INSERT INTO users (
-                        full_name,
-                        username,
-                        password_hash,
-                        role,
-                        account_status,
-                        allow_discount_override,
-                        allow_inventory_deletion,
-                        view_profit_reports
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        full_name,
-                        username,
-                        password_hash,
-                        "Admin",
-                        "Active",
-                        1,
-                        1,
-                        1,
-                    ),
-                )
-                user_id = cursor.lastrowid
-                conn.commit()
+            user_id = UserService(self.database_path).create_initial_admin(
+                full_name=full_name,
+                username=username,
+                password=password,
+            )
 
             user_info = {
                 "id": user_id,
                 "username": username,
                 "role": "Admin",
                 "display_name": full_name,
+                "permissions": sorted(default_permissions_for_role("Admin")),
             }
 
             QMessageBox.information(
@@ -351,6 +332,8 @@ class SetupAdminWindow(QWidget):
             self._show_error(f"User '{username}' already exists. Choose a different username.")
             self.username_input.selectAll()
             self.username_input.setFocus()
+        except PermissionError as error:
+            self._show_error(str(error))
         except sqlite3.Error as e:
             self._show_error(f"Database error: {e}")
 

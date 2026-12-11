@@ -17,10 +17,12 @@ for legacy records). It will not overwrite an existing `admin` user.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import sqlite3
 from pathlib import Path
 import sys
+
+from services.user_service import UserService
+from utils.module_permissions import ensure_user_permissions_schema
 
 try:
     from utils.db_path_resolver import get_resource_path
@@ -38,10 +40,6 @@ def resolve_db_path(preferred: str | None = None) -> Path:
     # Always resolve to the centralized ProgramData database location.
     candidate = get_resource_path("super_pos.db")
     return Path(candidate).resolve()
-
-
-def hash_password_sha256(password: str) -> str:
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
 
 
 def ensure_users_table(conn: sqlite3.Connection) -> None:
@@ -64,6 +62,7 @@ def ensure_users_table(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    ensure_user_permissions_schema(conn)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -80,25 +79,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ensure_users_table(conn)
 
-        cur = conn.cursor()
-        cur.execute("SELECT user_id FROM users WHERE LOWER(username)=LOWER(?)", ("admin",))
-        if cur.fetchone():
-            print("Admin user already exists. No action taken.")
-            return 0
-
-        # Hash password according to app's login check (sha256 hex digest)
-        password_plain = args.password
-        password_hash = hash_password_sha256(password_plain)
-
-        cur.execute(
-            "INSERT INTO users (full_name, username, password_hash, role, account_status, allow_discount_override, allow_inventory_deletion, view_profit_reports)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            ("Administrator", "admin", password_hash, "Admin", "Active", 1, 1, 1),
-        )
         conn.commit()
-
-        print("Default Admin user created successfully! Username: admin, Password: {}".format(password_plain))
+        user_id = UserService(db_path).create_initial_admin(
+            full_name="Administrator",
+            username="admin",
+            password=args.password,
+        )
+        print(f"Initial Admin user created successfully. User ID: {user_id}")
         return 0
+    except PermissionError as error:
+        print(f"Admin user was not created: {error}")
+        return 1
     except sqlite3.Error as e:
         print(f"Database error: {e}")
         return 2

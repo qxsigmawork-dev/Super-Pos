@@ -25,5 +25,8 @@
     "gemini_active_model": "gemini-3.7-flash",
     "enable_voice_item_add": true,
     "default_billing_mode": "Retail",
-    "send_bill_message_on_checkout": true
+    "send_bill_message_on_checkout": true,
+    "is_activated": true,
+    "hardware_id": "747F-F8B2-139D",
+    "license_key": "106A-C6EA-A14B-0645"
 }

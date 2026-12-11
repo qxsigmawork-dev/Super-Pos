@@ -1,18 +1,22 @@
 
 import sys
 import sqlite3
-import hashlib
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QTableWidget, QTableWidgetItem, QComboBox, QCheckBox,
     QGridLayout, QGroupBox, QHeaderView, QMessageBox, QDialog,
-    QDialogButtonBox
+    QDialogButtonBox, QScrollArea
 )
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QIcon
 from utils.db_path_resolver import get_resource_path
 from database.db_manager import get_shop_metadata
 from db_helper import DB_PATH
+from services.user_service import UserService
+from utils.module_permissions import (
+    DASHBOARD_MODULES,
+    default_permissions_for_role,
+)
 
 class PasswordChangeDialog(QDialog):
     """
@@ -61,35 +65,18 @@ class UserManagementWindow(QWidget):
         super().__init__(parent)
         self.db_path = db_path if db_path is not None else DB_PATH
         self.user_info = user_info or {}
+        self.user_service = UserService(self.db_path)
         self.shop_name = str(get_shop_metadata().get("shop_name") or "Business Name")
         self.current_user_id = None
         self._init_db()
+        if not self.user_service.is_admin(self.user_info.get("id")):
+            raise PermissionError("Only an active Admin can open User Management.")
         self._init_ui()
         self.load_users()
 
     def _init_db(self):
-        """Initializes the database and creates the users table if it doesn't exist."""
-        try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS users (
-                        user_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        full_name TEXT NOT NULL,
-                        username TEXT NOT NULL UNIQUE,
-                        password_hash TEXT NOT NULL,
-                        role TEXT NOT NULL CHECK(role IN ('Admin', 'Cashier', 'Salesman')),
-                        phone_number TEXT,
-                        account_status TEXT NOT NULL DEFAULT 'Active' CHECK(account_status IN ('Active', 'Disabled')),
-                        allow_discount_override INTEGER DEFAULT 0,
-                        allow_inventory_deletion INTEGER DEFAULT 0,
-                        view_profit_reports INTEGER DEFAULT 0
-                    )
-                """)
-
-                conn.commit()
-        except sqlite3.Error as e:
-            self._show_message("Database Error", f"An error occurred during database initialization: {e}", QMessageBox.Icon.Critical)
+        """Create or migrate the local users schema without deleting user data."""
+        self.user_service.ensure_schema()
 
     def _init_ui(self):
         """Initializes the user interface."""
@@ -105,10 +92,11 @@ class UserManagementWindow(QWidget):
         directory_group = QGroupBox("Staff & Admin Accounts Directory")
         directory_layout = QVBoxLayout(directory_group)
         self.user_table = QTableWidget()
-        self.user_table.setColumnCount(9)
+        self.user_table.setColumnCount(10)
         self.user_table.setHorizontalHeaderLabels([
             "User ID", "Full Name", "Username", "Role", "Phone Number",
-            "Status", "Discount Override", "Inventory Deletion", "View Reports"
+            "Status", "Discount Override", "Inventory Deletion", "View Reports",
+            "Module Access",
         ])
         self.user_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.user_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -144,6 +132,44 @@ class UserManagementWindow(QWidget):
         form_layout.addWidget(QLabel("Phone Number:"), 4, 0)
         form_layout.addWidget(self.phone_input, 4, 1)
 
+        self.module_permission_checks: dict[str, QCheckBox] = {}
+        module_group = QGroupBox("Dashboard Module Permissions")
+        module_layout = QVBoxLayout(module_group)
+        module_actions = QHBoxLayout()
+        select_all_button = self._create_button(
+            "Select All", self._select_all_permissions
+        )
+        clear_all_button = self._create_button(
+            "Clear All", self._clear_all_permissions
+        )
+        module_actions.addWidget(select_all_button)
+        module_actions.addWidget(clear_all_button)
+        module_actions.addStretch()
+        module_layout.addLayout(module_actions)
+
+        module_scroll = QScrollArea()
+        module_scroll.setWidgetResizable(True)
+        module_scroll.setMinimumHeight(150)
+        module_scroll.setMaximumHeight(230)
+        module_content = QWidget()
+        module_grid = QGridLayout(module_content)
+        module_grid.setContentsMargins(8, 8, 8, 8)
+        module_grid.setHorizontalSpacing(16)
+        module_grid.setVerticalSpacing(6)
+        for index, (permission_key, label) in enumerate(DASHBOARD_MODULES):
+            checkbox = QCheckBox(label)
+            self.module_permission_checks[permission_key] = checkbox
+            module_grid.addWidget(checkbox, index // 2, index % 2)
+        module_scroll.setWidget(module_content)
+        module_layout.addWidget(module_scroll)
+        module_help = QLabel(
+            "User Management is reserved for Admin accounts. Other modules are "
+            "checked individually for each user."
+        )
+        module_help.setWordWrap(True)
+        module_layout.addWidget(module_help)
+        form_layout.addWidget(module_group, 5, 0, 1, 2)
+
         # --- Admin Override Privileges ---
         privileges_group = QGroupBox("Admin Override Privileges")
         privileges_layout = QVBoxLayout(privileges_group)
@@ -176,6 +202,9 @@ class UserManagementWindow(QWidget):
         controls_layout.addWidget(actions_group, 1)
         main_layout.addLayout(controls_layout)
 
+        self.role_combo.setCurrentText("Salesman")
+        self.role_combo.currentTextChanged.connect(self._on_role_changed)
+        self._on_role_changed(self.role_combo.currentText())
         self._apply_stylesheet()
 
     def _create_line_edit(self, placeholder, echo_mode=QLineEdit.EchoMode.Normal):
@@ -296,106 +325,210 @@ class UserManagementWindow(QWidget):
         """
         self.setStyleSheet(stylesheet)
     
-    def _hash_password(self, password):
-        """Hashes a password using SHA-256."""
-        return hashlib.sha256(password.encode('utf-8')).hexdigest()
+    def _actor_id(self):
+        return self.user_info.get("id")
+
+    def _ensure_admin(self) -> bool:
+        try:
+            self.user_service.require_admin(self._actor_id())
+            return True
+        except PermissionError:
+            self._show_message(
+                "Access Denied",
+                "Only an active Admin can manage user accounts.",
+                QMessageBox.Icon.Warning,
+            )
+            self.close()
+            return False
+        except sqlite3.Error as error:
+            self._show_message(
+                "Database Error",
+                f"Could not verify Admin access: {error}",
+                QMessageBox.Icon.Critical,
+            )
+            return False
+
+    def _on_role_changed(self, role: str) -> None:
+        management_check = self.module_permission_checks["user_management"]
+        management_check.setEnabled(role == "Admin")
+        if role == "Admin":
+            for checkbox in self.module_permission_checks.values():
+                checkbox.setChecked(True)
+            management_check.setEnabled(False)
+            return
+
+        management_check.setChecked(False)
+        if self.current_user_id is None:
+            defaults = default_permissions_for_role(role)
+            for key, checkbox in self.module_permission_checks.items():
+                checkbox.setChecked(key in defaults)
+
+    def _selected_permissions(self) -> list[str]:
+        return [
+            key
+            for key, checkbox in self.module_permission_checks.items()
+            if checkbox.isChecked()
+        ]
+
+    def _select_all_permissions(self) -> None:
+        for checkbox in self.module_permission_checks.values():
+            checkbox.setChecked(True)
+        management_check = self.module_permission_checks["user_management"]
+        management_check.setChecked(self.role_combo.currentText() == "Admin")
+        management_check.setEnabled(False)
+
+    def _clear_all_permissions(self) -> None:
+        for checkbox in self.module_permission_checks.values():
+            checkbox.setChecked(False)
+        management_check = self.module_permission_checks["user_management"]
+        management_check.setChecked(self.role_combo.currentText() == "Admin")
+        management_check.setEnabled(False)
 
     def load_users(self):
-        """Loads all users from the database into the table widget."""
+        """Load user accounts after verifying the current Admin in SQLite."""
+        if not self._ensure_admin():
+            return
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT user_id, full_name, username, role, phone_number, account_status, allow_discount_override, allow_inventory_deletion, view_profit_reports FROM users ORDER BY user_id")
-                users = cursor.fetchall()
-                
-                self.user_table.setRowCount(0)
-                for row_number, user in enumerate(users):
-                    self.user_table.insertRow(row_number)
-                    for column_number, data in enumerate(user):
-                        item = QTableWidgetItem(str(data))
-                        if column_number in [6, 7, 8]: # Privileges
-                            item.setText("Yes" if data == 1 else "No")
-                            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                        self.user_table.setItem(row_number, column_number, item)
-                self.user_table.resizeColumnsToContents()
-        except sqlite3.Error as e:
-            self._show_message("Load Error", f"Failed to load users: {e}", QMessageBox.Icon.Warning)
+            users = self.user_service.list_users(self._actor_id())
+            self.user_table.setRowCount(0)
+            for row_number, user in enumerate(users):
+                values = [
+                    user["user_id"],
+                    user["full_name"],
+                    user["username"],
+                    user["role"],
+                    user["phone_number"] or "",
+                    user["account_status"],
+                    user["allow_discount_override"],
+                    user["allow_inventory_deletion"],
+                    user["view_profit_reports"],
+                    f'{len(user["permissions"])} / {len(DASHBOARD_MODULES)}',
+                ]
+                self.user_table.insertRow(row_number)
+                for column_number, value in enumerate(values):
+                    if column_number in (6, 7, 8):
+                        value = "Yes" if value else "No"
+                    item = QTableWidgetItem(str(value))
+                    if column_number in (6, 7, 8, 9):
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.user_table.setItem(row_number, column_number, item)
+            self.user_table.resizeColumnsToContents()
+        except (sqlite3.Error, PermissionError) as error:
+            self._show_message(
+                "Load Error",
+                f"Failed to load users: {error}",
+                QMessageBox.Icon.Warning,
+            )
 
     def _on_user_selected(self):
-        """Populates form fields when a user is selected from the table."""
+        """Populate account fields and module checks for the selected user."""
+        if getattr(self, "_clearing_inputs", False):
+            return
         selected_rows = self.user_table.selectionModel().selectedRows()
         if not selected_rows:
             self.clear_inputs()
-            self.current_user_id = None
             return
 
         selected_row = selected_rows[0].row()
         self.current_user_id = int(self.user_table.item(selected_row, 0).text())
+        try:
+            user = self.user_service.get_user(
+                self._actor_id(), self.current_user_id
+            )
+        except (sqlite3.Error, PermissionError) as error:
+            self._show_message("Load Error", str(error), QMessageBox.Icon.Warning)
+            return
+        if user is None:
+            self.clear_inputs()
+            return
 
-        self.full_name_input.setText(self.user_table.item(selected_row, 1).text())
-        self.username_input.setText(self.user_table.item(selected_row, 2).text())
-        self.role_combo.setCurrentText(self.user_table.item(selected_row, 3).text())
-        self.phone_input.setText(self.user_table.item(selected_row, 4).text())
-        
+        self.full_name_input.setText(user["full_name"])
+        self.username_input.setText(user["username"])
+        self.role_combo.blockSignals(True)
+        self.role_combo.setCurrentText(user["role"])
+        self.role_combo.blockSignals(False)
+        self.phone_input.setText(user["phone_number"] or "")
         self.password_input.clear()
         self.password_input.setPlaceholderText("Password unchanged")
-        
-        self.discount_override_check.setChecked(self.user_table.item(selected_row, 6).text() == 'Yes')
-        self.inventory_deletion_check.setChecked(self.user_table.item(selected_row, 7).text() == 'Yes')
-        self.profit_reports_check.setChecked(self.user_table.item(selected_row, 8).text() == 'Yes')
+        self.discount_override_check.setChecked(
+            bool(user["allow_discount_override"])
+        )
+        self.inventory_deletion_check.setChecked(
+            bool(user["allow_inventory_deletion"])
+        )
+        self.profit_reports_check.setChecked(bool(user["view_profit_reports"]))
+        self._set_permission_checks(user["permissions"], user["role"])
+
+    def _set_permission_checks(self, permissions, role: str) -> None:
+        selected = set(permissions)
+        for key, checkbox in self.module_permission_checks.items():
+            checkbox.setChecked(key in selected)
+        self.module_permission_checks["user_management"].setChecked(
+            role == "Admin"
+        )
+        self.module_permission_checks["user_management"].setEnabled(False)
 
     def clear_inputs(self):
-        """Clears all input fields."""
-        self.full_name_input.clear()
-        self.username_input.clear()
-        self.password_input.clear()
-        self.password_input.setPlaceholderText("Password")
-        self.phone_input.clear()
-        self.role_combo.setCurrentIndex(0)
-        self.discount_override_check.setChecked(False)
-        self.inventory_deletion_check.setChecked(False)
-        self.profit_reports_check.setChecked(False)
-        self.current_user_id = None
-        self.user_table.clearSelection()
+        """Reset the form to least-privilege defaults for a new Salesman."""
+        self._clearing_inputs = True
+        try:
+            self.current_user_id = None
+            self.user_table.clearSelection()
+            self.full_name_input.clear()
+            self.username_input.clear()
+            self.password_input.clear()
+            self.password_input.setPlaceholderText("Password")
+            self.phone_input.clear()
+            self.role_combo.blockSignals(True)
+            self.role_combo.setCurrentText("Salesman")
+            self.role_combo.blockSignals(False)
+            self.discount_override_check.setChecked(False)
+            self.inventory_deletion_check.setChecked(False)
+            self.profit_reports_check.setChecked(False)
+            self._set_permission_checks(
+                default_permissions_for_role("Salesman"), "Salesman"
+            )
+        finally:
+            self._clearing_inputs = False
 
     def add_user(self):
-        """Adds a new user to the database."""
+        """Create a user through the Admin-authorized user service."""
+        if not self._ensure_admin():
+            return
         full_name = self.full_name_input.text().strip()
         username = self.username_input.text().strip()
         password = self.password_input.text()
         role = self.role_combo.currentText()
         phone = self.phone_input.text().strip()
-        
-        if not all([full_name, username, password]):
-            self._show_message("Input Error", "Full Name, Username, and Password are required.", QMessageBox.Icon.Warning)
-            return
-
-        password_hash = self._hash_password(password)
-        privileges = (
-            int(self.discount_override_check.isChecked()),
-            int(self.inventory_deletion_check.isChecked()),
-            int(self.profit_reports_check.isChecked())
-        )
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("""
-                    INSERT INTO users (full_name, username, password_hash, role, phone_number, allow_discount_override, allow_inventory_deletion, view_profit_reports)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, (full_name, username, password_hash, role, phone, *privileges))
-                conn.commit()
+            self.user_service.create_user(
+                self._actor_id(),
+                full_name=full_name,
+                username=username,
+                password=password,
+                role=role,
+                phone_number=phone,
+                allow_discount_override=self.discount_override_check.isChecked(),
+                allow_inventory_deletion=self.inventory_deletion_check.isChecked(),
+                view_profit_reports=self.profit_reports_check.isChecked(),
+                permissions=self._selected_permissions(),
+            )
             self._show_message("Success", f"User '{username}' added successfully.", QMessageBox.Icon.Information)
             self.load_users()
             self.clear_inputs()
             self.user_updated.emit()
         except sqlite3.IntegrityError:
             self._show_message("Input Error", f"Username '{username}' already exists.", QMessageBox.Icon.Warning)
+        except (ValueError, PermissionError) as error:
+            self._show_message("Input Error", str(error), QMessageBox.Icon.Warning)
         except sqlite3.Error as e:
             self._show_message("Database Error", f"Failed to add user: {e}", QMessageBox.Icon.Critical)
 
     def update_user(self):
-        """Updates the selected user's details."""
+        """Update account role and module access via the Admin-only service."""
+        if not self._ensure_admin():
+            return
         if self.current_user_id is None:
             self._show_message("Selection Error", "Please select a user to update.", QMessageBox.Icon.Warning)
             return
@@ -404,36 +537,35 @@ class UserManagementWindow(QWidget):
         username = self.username_input.text().strip()
         role = self.role_combo.currentText()
         phone = self.phone_input.text().strip()
-        privileges = (
-            int(self.discount_override_check.isChecked()),
-            int(self.inventory_deletion_check.isChecked()),
-            int(self.profit_reports_check.isChecked())
-        )
-        
-        if not all([full_name, username]):
-            self._show_message("Input Error", "Full Name and Username are required.", QMessageBox.Icon.Warning)
-            return
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("""
-                    UPDATE users SET full_name=?, username=?, role=?, phone_number=?,
-                    allow_discount_override=?, allow_inventory_deletion=?, view_profit_reports=?
-                    WHERE user_id=?
-                """, (full_name, username, role, phone, *privileges, self.current_user_id))
-                conn.commit()
+            self.user_service.update_user(
+                self._actor_id(),
+                self.current_user_id,
+                full_name=full_name,
+                username=username,
+                role=role,
+                phone_number=phone,
+                allow_discount_override=self.discount_override_check.isChecked(),
+                allow_inventory_deletion=self.inventory_deletion_check.isChecked(),
+                view_profit_reports=self.profit_reports_check.isChecked(),
+                permissions=self._selected_permissions(),
+            )
             self._show_message("Success", f"User '{username}' updated successfully.", QMessageBox.Icon.Information)
             self.load_users()
             self.clear_inputs()
             self.user_updated.emit()
         except sqlite3.IntegrityError:
             self._show_message("Input Error", f"Username '{username}' may already be in use by another account.", QMessageBox.Icon.Warning)
+        except (ValueError, PermissionError) as error:
+            self._show_message("Update Denied", str(error), QMessageBox.Icon.Warning)
         except sqlite3.Error as e:
             self._show_message("Database Error", f"Failed to update user: {e}", QMessageBox.Icon.Critical)
             
     def change_password(self):
-        """Changes the password for the selected user."""
+        """Reset a selected user's password as an authenticated Admin."""
+        if not self._ensure_admin():
+            return
         if self.current_user_id is None:
             self._show_message("Selection Error", "Please select a user to change their password.", QMessageBox.Icon.Warning)
             return
@@ -449,85 +581,75 @@ class UserManagementWindow(QWidget):
                 self._show_message("Password Mismatch", "The passwords do not match.", QMessageBox.Icon.Warning)
                 return
 
-            new_password_hash = self._hash_password(new_password)
             try:
-                with sqlite3.connect(self.db_path) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("UPDATE users SET password_hash=? WHERE user_id=?", (new_password_hash, self.current_user_id))
-                    conn.commit()
+                self.user_service.change_password(
+                    self._actor_id(), self.current_user_id, new_password
+                )
                 self._show_message("Success", f"Password for user '{username}' has been changed.", QMessageBox.Icon.Information)
                 self.clear_inputs()
+            except (ValueError, PermissionError) as error:
+                self._show_message("Action Denied", str(error), QMessageBox.Icon.Warning)
             except sqlite3.Error as e:
                 self._show_message("Database Error", f"Failed to change password: {e}", QMessageBox.Icon.Critical)
 
     def toggle_status(self):
-        """Toggles the selected user's account status between 'Active' and 'Disabled'."""
+        """Toggle status only after the service verifies an active Admin."""
+        if not self._ensure_admin():
+            return
         if self.current_user_id is None:
             self._show_message("Selection Error", "Please select a user to change their status.", QMessageBox.Icon.Warning)
             return
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT account_status FROM users WHERE user_id=?", (self.current_user_id,))
-                current_status = cursor.fetchone()[0]
-                
-                new_status = "Disabled" if current_status == "Active" else "Active"
-                
-                cursor.execute("UPDATE users SET account_status=? WHERE user_id=?", (new_status, self.current_user_id))
-                conn.commit()
-                
+            new_status = self.user_service.toggle_status(
+                self._actor_id(), self.current_user_id
+            )
             self._show_message("Success", f"User status changed to '{new_status}'.", QMessageBox.Icon.Information)
             self.load_users()
             self.clear_inputs()
             self.user_updated.emit()
+        except (ValueError, PermissionError) as error:
+            self._show_message("Action Denied", str(error), QMessageBox.Icon.Warning)
         except sqlite3.Error as e:
             self._show_message("Database Error", f"Failed to toggle status: {e}", QMessageBox.Icon.Critical)
 
     def delete_user(self):
-        """Deletes the selected user after validating restrictions and confirming the action."""
+        """Delete a user through the Admin-authorized service."""
+        if not self._ensure_admin():
+            return
         if self.current_user_id is None:
             self._show_message("Selection Error", "Please select a user to delete.", QMessageBox.Icon.Warning)
             return
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT username, role FROM users WHERE user_id=?", (self.current_user_id,))
-                row = cursor.fetchone()
-                if row is None:
-                    self._show_message("Selection Error", "The selected user could not be found.", QMessageBox.Icon.Warning)
-                    return
-
-                username, role = row
-                if username.lower() == "admin":
-                    self._show_message("Action Denied", "The built-in admin account cannot be deleted.", QMessageBox.Icon.Warning)
-                    return
-
-                current_user_id = self.user_info.get('id')
-                current_username = self.user_info.get('username')
-                if current_user_id == self.current_user_id or (current_username and current_username == username):
-                    self._show_message("Action Denied", "You cannot delete the account currently logged in.", QMessageBox.Icon.Warning)
-                    return
-
-                confirmation = QMessageBox.question(
-                    self,
-                    "Confirm Delete",
-                    f"Are you sure you want to permanently delete the user '{username}'?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No
+            user = self.user_service.get_user(
+                self._actor_id(), self.current_user_id
+            )
+            if user is None:
+                self._show_message(
+                    "Selection Error",
+                    "The selected user could not be found.",
+                    QMessageBox.Icon.Warning,
                 )
-
-                if confirmation != QMessageBox.StandardButton.Yes:
-                    return
-
-                cursor.execute("DELETE FROM users WHERE user_id=?", (self.current_user_id,))
-                conn.commit()
-
+                return
+            confirmation = QMessageBox.question(
+                self,
+                "Confirm Delete",
+                f"Are you sure you want to permanently delete the user '{user['username']}'?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if confirmation != QMessageBox.StandardButton.Yes:
+                return
+            username = self.user_service.delete_user(
+                self._actor_id(), self.current_user_id
+            )
             self._show_message("Success", f"User '{username}' has been deleted.", QMessageBox.Icon.Information)
             self.load_users()
             self.clear_inputs()
             self.user_updated.emit()
+        except (ValueError, PermissionError) as error:
+            self._show_message("Action Denied", str(error), QMessageBox.Icon.Warning)
         except sqlite3.Error as e:
             self._show_message("Database Error", f"Failed to delete user: {e}", QMessageBox.Icon.Critical)
 

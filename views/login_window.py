@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from utils.db_path_resolver import get_resource_path
+from utils.module_permissions import ensure_user_permissions_schema, get_user_permissions
 
 
 class LoginWindow(QWidget):
@@ -144,14 +145,27 @@ class LoginWindow(QWidget):
         connection = None
         try:
             connection = sqlite3.connect(self.database_path)
+            ensure_user_permissions_schema(connection)
             user_row = connection.execute(
-                "SELECT user_id, username, role, full_name, password_hash, account_status FROM users WHERE LOWER(username) = LOWER(?)",
+                """
+                SELECT user_id, username, role, full_name, password_hash,
+                       account_status, permissions_json
+                FROM users WHERE LOWER(username) = LOWER(?)
+                """,
                 (username,),
             ).fetchone()
             if not user_row:
                 QMessageBox.warning(self, "Login Failed", "The specified username does not exist.")
                 return
-            user_id, db_username, role, full_name, db_hash, account_status = user_row
+            (
+                user_id,
+                db_username,
+                role,
+                full_name,
+                db_hash,
+                account_status,
+                _permissions_json,
+            ) = user_row
             if account_status != "Active":
                 QMessageBox.critical(self, "Account Disabled", f"The account for '{db_username}' is disabled.")
                 return
@@ -161,7 +175,13 @@ class LoginWindow(QWidget):
                 self.password_input.clear()
                 self.password_input.setFocus()
                 return
-            user_info = {"id": user_id, "username": db_username, "role": role, "display_name": full_name}
+            user_info = {
+                "id": user_id,
+                "username": db_username,
+                "role": role,
+                "display_name": full_name,
+                "permissions": sorted(get_user_permissions(connection, user_id)),
+            }
             if self._on_login_success is not None:
                 self._on_login_success(user_info)
             self.login_successful.emit(user_info)
