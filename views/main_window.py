@@ -788,7 +788,7 @@ class MainDashboardView(QWidget):
     def open_backup(self): return self._launch_fresh("backup", lambda: BackupWindow(parent=self))
     def open_user_management(self): return self._launch_fresh("user_management", lambda: UserManagementWindow(user_info=self.user_info))
     def open_settings(self, action=None):
-        return self._launch_fresh(
+        settings_window = self._launch_fresh(
             "settings",
             lambda: SystemSettingsWindow(
                 db_manager=self.db,
@@ -883,20 +883,14 @@ class MainDashboardView(QWidget):
         self.deleteLater()
 
     def _perform_auto_backup(self):
-        default_backup_path = get_resource_path("backups")
-        backup_dir = Path(default_backup_path); config_file = Path(get_resource_path("config.json"))
-        if config_file.exists():
-            try:
-                with open(config_file, 'r', encoding='utf-8') as f: config = json.load(f)
-                backup_dir = Path(config.get("backup_path", default_backup_path))
-            except (json.JSONDecodeError, IOError): pass
-        
-        backup_dir.mkdir(exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_filepath = backup_dir / f"AutoBackup_OnExit_{timestamp}.db"
         try:
+            backup_dir = Path.home() / "SuperPOS_Backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_filepath = backup_dir / f"AutoBackup_OnExit_{timestamp}.db"
             if os.path.exists(DB_PATH): shutil.copy(DB_PATH, backup_filepath); print(f"Auto-backup successful: {backup_filepath}")
-        except Exception as e: print(f"Auto-backup failed: {e}")
+        except Exception:
+            LOG.exception("Auto-backup failed")
 
     def apply_role(self) -> None:
         display_name = self.user_info.get("display_name", "Unknown"); role = self.user_info.get("role", "Unknown")

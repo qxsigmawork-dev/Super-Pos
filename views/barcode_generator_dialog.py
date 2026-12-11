@@ -1230,18 +1230,13 @@ class BarcodeGeneratorDialog(QDialog):
         super().closeEvent(event)
 
     # =========================================================================
-    # PRINTING LOGIC (Rasterize to Image)
+    # LABEL PRINTING
     # =========================================================================
     def _execute_print(self) -> None:
         """
-        Physical Print Routine (Raw Pixel Drawing on Default Canvas).
-        
-        Bypasses QPageSize and custom driver page settings completely:
-        1. Calculates exact pixel dimensions (target_width_px, target_height_px) for selected size.
-        2. Renders the sticker directly into a pixel-perfect QPixmap.
-        3. Initializes QPrinter on default settings without setting margins, page size, or setFullPage.
-        4. Draws the QPixmap strictly at (0, 0) up to (target_width_px, target_height_px).
-        5. Sets printer.setCopyCount(copies); physical gap sensor stops paper feed at roll gap.
+        Print one page per label using the selected physical form dimensions.
+        The driver must receive the label's page size; otherwise it may spool a
+        default Letter/A4 page and feed the remainder as blank stock.
         """
         # 1. Error Handling & Validation
         product_name = self.txt_product_name.text().strip()
@@ -1286,11 +1281,22 @@ class BarcodeGeneratorDialog(QDialog):
         if target_info is None or target_info.isNull():
             target_info = self._get_default_label_printer_info()
 
-        # Initialize printer with default settings - NO margins, NO page size, NO setFullPage
+        # Configure the actual job page before rendering or submitting it.
         printer = QPrinter(target_info, QPrinter.PrinterMode.HighResolution) if target_info else QPrinter(QPrinter.PrinterMode.HighResolution)
-
         copies = max(1, self.spn_copies.value())
-        printer.setCopyCount(copies)
+        label_page = QPageSize(
+            QSizeF(target_w, target_h),
+            QPageSize.Unit.Millimeter,
+            f"Label {target_w:g} x {target_h:g} mm",
+        )
+        printer.setPageSize(label_page)
+        printer.setPageOrientation(
+            QPageLayout.Orientation.Landscape
+            if target_w > target_h
+            else QPageLayout.Orientation.Portrait
+        )
+        printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+        printer.setFullPage(True)
 
         # Optional Print Dialog (if user explicitly enabled it)
         if hasattr(self, "chk_show_dialog") and self.chk_show_dialog.isChecked():
@@ -1298,7 +1304,16 @@ class BarcodeGeneratorDialog(QDialog):
             dlg.setWindowTitle(f"Print Barcode Labels ({target_w:.0f}×{target_h:.0f} mm)")
             if dlg.exec() != QPrintDialog.DialogCode.Accepted:
                 return
-            printer.setCopyCount(copies)
+            # A print dialog can replace the form; restore the selected label
+            # dimensions so its default paper size cannot leak into this job.
+            printer.setPageSize(label_page)
+            printer.setPageOrientation(
+                QPageLayout.Orientation.Landscape
+                if target_w > target_h
+                else QPageLayout.Orientation.Portrait
+            )
+            printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+            printer.setFullPage(True)
 
         # 3. Render Sticker to an Exact Pixel Image
         # Calculate exact pixels needed for selected size (e.g. 50x25mm at 203 DPI ~ 400x200 px)
@@ -1319,7 +1334,8 @@ class BarcodeGeneratorDialog(QDialog):
         )
         img_painter.end()
 
-        # 4. Draw Image to Canvas with a STRICT Viewport
+        # 4. Draw exactly one label page per requested copy.
+        printer.setCopyCount(1)
         painter = QPainter()
         if not painter.begin(printer):
             QMessageBox.critical(
@@ -1330,9 +1346,16 @@ class BarcodeGeneratorDialog(QDialog):
             return
 
         try:
-            # Paint strictly at (0, 0) up to target_width_px and target_height_px
-            draw_rect = QRectF(0.0, 0.0, float(target_width_px), float(target_height_px))
-            painter.drawPixmap(draw_rect.toRect(), sticker_pixmap)
+            page_rect = printer.paperRect(QPrinter.Unit.DevicePixel).toRect()
+            if page_rect.width() <= 0 or page_rect.height() <= 0:
+                raise RuntimeError("The printer returned an invalid label page size.")
+            for copy_index in range(copies):
+                if copy_index and not printer.newPage():
+                    raise RuntimeError("The printer could not start the next label page.")
+                # Keep the raster's device-pixel dimensions. Stretching it to
+                # the driver's page rectangle can enlarge it onto neighboring
+                # labels when the driver substitutes a different media form.
+                painter.drawPixmap(0, 0, sticker_pixmap)
         except Exception as e:
             QMessageBox.critical(self, "Printing Exception", f"Printing failed with error:\n{e}")
             return

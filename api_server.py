@@ -10,7 +10,6 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PySide6.QtWidgets import QApplication
-import uvicorn
 from utils.db_path_resolver import get_db_connection, get_resource_path
 from views.customer_window import CustomerWindow
 
@@ -1643,9 +1642,3 @@ def print_receipt(invoice_id: str):
 def print_sale(invoice_id: str):
     """Backward-compatible invoice print route using the existing desktop print layout."""
     return _print_invoice_with_existing_layout(invoice_id)
-
-# Jab hum is file ko chalayenge toh server start ho jayega
-if __name__ == "__main__":
-    print("Starting SuperPOS Local Server on port 8000...")
-    # host="0.0.0.0" ka matlab hai ke local WiFi par maujood koi bhi mobile isay access kar sakta hai
-    uvicorn.run(app, host="0.0.0.0", port=8000)

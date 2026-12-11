@@ -18,18 +18,36 @@ from database.db_manager import DatabaseManager
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+    QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QSpinBox, QTabWidget, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from utils.auto_select_inputs import install_numeric_input_auto_select
 from utils.smart_search import SmartSearchEngine
 from utils.whatsapp_service import send_whatsapp_message
 from views.ai_bill_scanner import AIBillScannerDialog
 
+PRODUCT_CATEGORIES = (
+    "General",
+    "Garments & Apparel",
+    "Food & Beverages",
+    "Grocery & Kiryana",
+    "Electronics & Appliances",
+    "Mobile & Accessories",
+    "Footwear",
+    "Cosmetics & Personal Care",
+    "Stationery & Books",
+    "Home & Kitchen",
+    "Hardware & Tools",
+    "Pharmacy & Health",
+    "Toys & Gifts",
+    "Other",
+)
+
 
 class InventoryWindow(QWidget):
-    """Live inventory search, CRUD, stock alerts, and syllabus bundles."""
+    """Live inventory search, CRUD, and stock alerts."""
 
     def __init__(self, database: str | Path | sqlite3.Connection = None, parent=None):
         super().__init__(parent)
@@ -47,6 +65,8 @@ class InventoryWindow(QWidget):
         
         self._ensure_schema()
         self._refresh_product_cache()
+        self._selected_product_id = None
+        self.product_form_fields = {}
         self._build_ui()
         self.load_categories()
         self.load_inventory()
@@ -130,16 +150,6 @@ class InventoryWindow(QWidget):
                 brand TEXT NOT NULL DEFAULT '', supplier_name TEXT NOT NULL DEFAULT '',
                 supplier_phone TEXT NOT NULL DEFAULT '', min_stock_alert REAL NOT NULL DEFAULT 5
             );
-            CREATE TABLE IF NOT EXISTS syllabus_bundles (
-                id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS syllabus_bundle_items (
-                bundle_id INTEGER NOT NULL, product_id INTEGER NOT NULL,
-                quantity REAL NOT NULL DEFAULT 1, PRIMARY KEY(bundle_id, product_id),
-                FOREIGN KEY(bundle_id) REFERENCES syllabus_bundles(id) ON DELETE CASCADE,
-                FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE CASCADE
-            );
         """)
         columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(products)")}
         required_columns = {
@@ -192,9 +202,7 @@ class InventoryWindow(QWidget):
         self.tabs.addTab(self._inventory_tab(), "Inventory Control")
         self.tabs.addTab(self._alerts_tab(), "Low Stock Alerts")
         self.tabs.addTab(self._supplier_ordering_tab(), "Supplier Ordering")
-        self.tabs.addTab(self._bundles_tab(), "Syllabus Bundle Creator")
         root.addWidget(self.tabs)
-        self.load_syllabus_bundles()
 
     def _inventory_tab(self) -> QWidget:
         tab = QWidget(); layout = QVBoxLayout(tab); layout.setContentsMargins(8, 8, 8, 8); layout.setSpacing(12)
@@ -214,30 +222,154 @@ class InventoryWindow(QWidget):
         self.btn_ai_scan = QPushButton("📷 AI Bill Scanner")
         self.btn_ai_scan.clicked.connect(self._open_ai_bill_scanner)
         buttons.addWidget(self.btn_ai_scan)
-        for text, method in (("Clear Form", self.clear_product_form), ("Import Excel", self.import_excel_products)):
+        for text, method in (("Import Excel", self.import_excel_products),):
             button = QPushButton(text); button.clicked.connect(method)
             buttons.addWidget(button)
         buttons.addStretch(); layout.addWidget(actions)
-        form = QFrame(); form.setObjectName("panel"); fields = QGridLayout(form)
-        self.product_id_label = QLabel("New Product"); self.product_id_label.setProperty("product_id", None)
-        self.barcode_input = QLineEdit(); self.barcode_input.setPlaceholderText("Barcode / Product Code")
-        self.item_name_input = QLineEdit(); self.item_name_input.setPlaceholderText("Item name")
-        self.category_input = QComboBox(); self.category_input.setEditable(True)
-        self.location_input = QLineEdit(); self.location_input.setPlaceholderText("e.g. Rack A-1, Shelf 2")
-        self.brand_input = QLineEdit(); self.brand_input.setPlaceholderText("e.g. Dollar, Piano")
-        self.supplier_name_input = QLineEdit(); self.supplier_name_input.setPlaceholderText("Supplier name")
-        self.supplier_phone_input = QLineEdit(); self.supplier_phone_input.setPlaceholderText("Supplier phone")
-        self.buy_price_input = self._number_input(0); self.retail_price_input = self._number_input(0); self.wholesale_price_input = self._number_input(0)
-        self.discount_input = self._number_input(0); self.discount_input.setSuffix(" %"); self.discount_input.setSingleStep(0.25)
-        self.stock_input = self._number_input(-9999999); self.minimum_alert_input = self._number_input(0)
-        self.retail_price_input.valueChanged.connect(self._update_visual_discount)
-        self.wholesale_price_input.valueChanged.connect(self._update_visual_discount)
-        widgets = [("PRODUCT ID", self.product_id_label), ("BARCODE", self.barcode_input), ("ITEM NAME", self.item_name_input), ("CATEGORY", self.category_input), ("ITEM LOCATION / RACK (OPTIONAL)", self.location_input), ("BRAND", self.brand_input), ("SUPPLIER NAME", self.supplier_name_input), ("SUPPLIER PHONE", self.supplier_phone_input), ("BUY PRICE", self.buy_price_input), ("RETAIL PRICE", self.retail_price_input), ("DISCOUNT %", self.discount_input), ("WHOLESALE PRICE", self.wholesale_price_input), ("CURRENT STOCK", self.stock_input), ("MINIMUM ALERT LEVEL", self.minimum_alert_input)]
-        for index, (label, widget) in enumerate(widgets):
-            col, row = index % 4, (index // 4) * 2
-            fields.addWidget(QLabel(label), row, col); fields.addWidget(widget, row + 1, col)
-        layout.addWidget(form)
         return tab
+
+    def _create_product_dialog(self, product: sqlite3.Row | None = None) -> QDialog:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Update Item" if product else "Add Item")
+        dialog.setModal(True)
+        dialog.setMinimumWidth(720)
+
+        layout = QVBoxLayout(dialog)
+        form = QFrame()
+        form.setObjectName("panel")
+        fields = QGridLayout(form)
+
+        barcode_input = QLineEdit()
+        barcode_input.setPlaceholderText("Barcode / Product Code")
+        name_input = QLineEdit()
+        name_input.setPlaceholderText("Item name")
+        category_input = QComboBox()
+        category_input.setEditable(True)
+        category_input.addItems(self._available_product_categories())
+        location_input = QLineEdit()
+        location_input.setPlaceholderText("e.g. Rack A-1, Shelf 2")
+
+        buy_price_input = self._number_input(0)
+        retail_price_input = self._number_input(0)
+        discount_input = self._number_input(0)
+        discount_input.setSuffix(" %")
+        discount_input.setSingleStep(0.25)
+        wholesale_price_input = self._number_input(0)
+        stock_input = self._number_input(-9999999)
+        minimum_alert_input = self._number_input(0)
+
+        self.product_form_fields = {
+            "barcode": barcode_input,
+            "name": name_input,
+            "category": category_input,
+            "location": location_input,
+            "buy": buy_price_input,
+            "retail": retail_price_input,
+            "discount": discount_input,
+            "wholesale": wholesale_price_input,
+            "stock": stock_input,
+            "minimum": minimum_alert_input,
+        }
+
+        core_fields = (
+            ("BARCODE", barcode_input),
+            ("ITEM NAME", name_input),
+            ("CATEGORY", category_input),
+            ("ITEM LOCATION (OPTIONAL)", location_input),
+            ("BUY PRICE", buy_price_input),
+            ("RETAIL PRICE", retail_price_input),
+            ("DISCOUNT %", discount_input),
+            ("WHOLESALE PRICE", wholesale_price_input),
+            ("CURRENT STOCK", stock_input),
+            ("MINIMUM STOCK ALERT", minimum_alert_input),
+        )
+        for index, (label, widget) in enumerate(core_fields):
+            column = index % 2
+            row = (index // 2) * 2
+            fields.addWidget(QLabel(label), row, column)
+            fields.addWidget(widget, row + 1, column)
+        fields.setColumnStretch(0, 1)
+        fields.setColumnStretch(1, 1)
+        layout.addWidget(form)
+
+        supplier_checkbox = QCheckBox("Add Brand & Supplier Details")
+        supplier_fields = QFrame()
+        supplier_fields.setObjectName("panel")
+        supplier_grid = QGridLayout(supplier_fields)
+        brand_input = QLineEdit()
+        brand_input.setPlaceholderText("Brand")
+        supplier_name_input = QLineEdit()
+        supplier_name_input.setPlaceholderText("Supplier name")
+        supplier_phone_input = QLineEdit()
+        supplier_phone_input.setPlaceholderText("Supplier phone")
+        for column, (label, widget) in enumerate((
+            ("BRAND", brand_input),
+            ("SUPPLIER NAME", supplier_name_input),
+            ("SUPPLIER PHONE", supplier_phone_input),
+        )):
+            supplier_grid.addWidget(QLabel(label), 0, column)
+            supplier_grid.addWidget(widget, 1, column)
+        layout.addWidget(supplier_checkbox)
+        layout.addWidget(supplier_fields)
+        def set_supplier_fields_visible(visible: bool) -> None:
+            supplier_fields.setVisible(visible)
+            if not visible:
+                brand_input.clear()
+                supplier_name_input.clear()
+                supplier_phone_input.clear()
+
+        supplier_checkbox.toggled.connect(set_supplier_fields_visible)
+        supplier_fields.setVisible(False)
+        self.product_form_fields.update({
+            "brand": brand_input,
+            "supplier_name": supplier_name_input,
+            "supplier_phone": supplier_phone_input,
+        })
+
+        retail_price_input.valueChanged.connect(self._update_visual_discount)
+        wholesale_price_input.valueChanged.connect(self._update_visual_discount)
+        if product is not None:
+            barcode_input.setText(product["barcode"] or "")
+            name_input.setText(product["name"] or "")
+            category_input.setCurrentText(product["category"] or "General")
+            location_input.setText(product["location"] or "")
+            buy_price_input.setValue(float(product["buy_price"] or 0))
+            retail_price_input.setValue(float(product["retail_price"] or 0))
+            wholesale_price_input.setValue(float(product["wholesale_price"] or 0))
+            stock_input.setValue(float(product["stock"] or 0))
+            minimum = product["min_stock_alert"] if "min_stock_alert" in product.keys() else product["minimum_alert_level"]
+            minimum_alert_input.setValue(float(minimum or 0))
+            brand_input.setText(product["brand"] or "")
+            supplier_name_input.setText(product["supplier_name"] or "")
+            supplier_phone_input.setText(product["supplier_phone"] or "")
+            has_supplier_details = any((
+                brand_input.text().strip(),
+                supplier_name_input.text().strip(),
+                supplier_phone_input.text().strip(),
+            ))
+            supplier_checkbox.setChecked(has_supplier_details)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        save_button = QPushButton("Save Changes" if product else "Add Item")
+        cancel_button = QPushButton("Cancel")
+        buttons.addWidget(save_button)
+        buttons.addWidget(cancel_button)
+        layout.addLayout(buttons)
+        save_button.clicked.connect(lambda: self._save_product(dialog, product))
+        cancel_button.clicked.connect(dialog.reject)
+        return dialog
+
+    def _available_product_categories(self) -> list[str]:
+        existing = []
+        if self._database_available():
+            existing = [
+                row["category"]
+                for row in self.connection.execute(
+                    "SELECT DISTINCT category FROM products WHERE TRIM(category) <> '' ORDER BY category COLLATE NOCASE"
+                )
+            ]
+        return list(dict.fromkeys((*PRODUCT_CATEGORIES, *existing)))
 
     def _open_ai_bill_scanner(self) -> None:
         dialog = AIBillScannerDialog(self.connection, self)
@@ -274,37 +406,6 @@ class InventoryWindow(QWidget):
         self.load_supplier_order_rows()
         return tab
 
-    def _bundles_tab(self) -> QWidget:
-        tab = QWidget(); layout = QVBoxLayout(tab); layout.setContentsMargins(8, 8, 8, 8); layout.setSpacing(12)
-        panel = QFrame(); panel.setObjectName("panel"); header = QHBoxLayout(panel)
-        self.bundle_name_input = QLineEdit(); self.bundle_name_input.setPlaceholderText("Bundle name, e.g. Class 5 - Standard Set")
-        save = QPushButton("Save Syllabus Bundle"); save.clicked.connect(self.save_syllabus_bundle)
-        clear = QPushButton("Clear Selection"); clear.clicked.connect(self.clear_bundle_form)
-        header.addWidget(QLabel("BUNDLE NAME")); header.addWidget(self.bundle_name_input, 1); header.addWidget(save); header.addWidget(clear); layout.addWidget(panel)
-        info = QLabel("Select the existing books/items and set the required quantity for each."); info.setObjectName("sectionTitle"); layout.addWidget(info)
-
-        saved_panel = QFrame(); saved_panel.setObjectName("panel")
-        saved_layout = QVBoxLayout(saved_panel); saved_layout.setSpacing(8)
-        saved_label = QLabel("Saved Syllabus Bundles"); saved_label.setObjectName("sectionTitle")
-        self.saved_bundles_table = QTableWidget(0, 4)
-        self.saved_bundles_table.setHorizontalHeaderLabels(("Bundle Name", "Items", "Created", "Action"))
-        self.saved_bundles_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.saved_bundles_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.saved_bundles_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.saved_bundles_table.setShowGrid(True)
-        self.saved_bundles_table.verticalHeader().setVisible(False)
-        self.saved_bundles_table.itemSelectionChanged.connect(self._load_selected_bundle_from_table)
-        saved_layout.addWidget(saved_label)
-        saved_layout.addWidget(self.saved_bundles_table)
-        layout.addWidget(saved_panel)
-
-        self.bundle_products_table = QTableWidget(0, 5); self.bundle_products_table.setHorizontalHeaderLabels(("Include", "Product ID / Barcode", "Book / Item Name", "Category", "Quantity"))
-        self.bundle_products_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.bundle_products_table.setShowGrid(True)
-        header_view = self.bundle_products_table.horizontalHeader(); header_view.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.bundle_products_table, 1)
-        return tab
-
     def _product_table(self) -> QTableWidget:
         table = QTableWidget(0, 8); table.setHorizontalHeaderLabels(("Product ID / Barcode", "Item Name", "Category", "Location", "Retail Price", "Wholesale Price", "Current Stock", "Minimum Alert"))
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); table.setShowGrid(True); table.verticalHeader().setVisible(False)
@@ -318,16 +419,17 @@ class InventoryWindow(QWidget):
 
     def _update_visual_discount(self, _value: float = 0.0) -> None:
         try:
-            retail = float(self.retail_price_input.value())
+            retail = float(self.product_form_fields["retail"].value())
         except (ValueError, TypeError):
             retail = 0.0
         try:
-            wholesale = float(self.wholesale_price_input.value())
+            wholesale = float(self.product_form_fields["wholesale"].value())
         except (ValueError, TypeError):
             wholesale = 0.0
         discount_pct = round(((retail - wholesale) / retail) * 100, 2) if retail > 0 and wholesale > 0 and retail >= wholesale else 0.0
-        self.discount_input.setDecimals(1 if discount_pct % 1 else 0)
-        self.discount_input.setValue(discount_pct)
+        discount_input = self.product_form_fields["discount"]
+        discount_input.setDecimals(1 if discount_pct % 1 else 0)
+        discount_input.setValue(discount_pct)
 
     def _tokenize_search_query(self, search_input: str) -> list[str]:
         """
@@ -368,10 +470,15 @@ class InventoryWindow(QWidget):
     def load_categories(self) -> None:
         if not self._database_available():
             return
-        current_filter, current_category = self.category_filter.currentText(), self.category_input.currentText()
+        current_filter = self.category_filter.currentText()
         categories = [row["category"] for row in self.connection.execute("SELECT DISTINCT category FROM products WHERE TRIM(category) <> '' ORDER BY category COLLATE NOCASE")]
         self.category_filter.blockSignals(True); self.category_filter.clear(); self.category_filter.addItem("All Categories"); self.category_filter.addItems(categories); self.category_filter.setCurrentText(current_filter or "All Categories"); self.category_filter.blockSignals(False)
-        self.category_input.clear(); self.category_input.addItems(list(dict.fromkeys(["Stationers", "Sports", "Books", "General", *categories]))); self.category_input.setCurrentText(current_category or "General")
+        category_input = self.product_form_fields.get("category")
+        if category_input is not None:
+            current_category = category_input.currentText()
+            category_input.clear()
+            category_input.addItems(list(dict.fromkeys((*PRODUCT_CATEGORIES, *categories))))
+            category_input.setCurrentText(current_category or "General")
         self.load_supplier_brands()
 
     def load_supplier_brands(self) -> None:
@@ -476,7 +583,6 @@ class InventoryWindow(QWidget):
             # once avoids extra SQLite work for every character typed.
             if not getattr(self, "_inventory_aux_loaded", False):
                 self.load_alerts()
-                self.load_bundle_products()
                 self._inventory_aux_loaded = True
         except Exception:
             print("Failed to load Stock Manager products:")
@@ -522,20 +628,29 @@ class InventoryWindow(QWidget):
             table.setUpdatesEnabled(True)
 
     def populate_selected_product(self) -> None:
-        if not self._database_available():
-            return
         selected = self.inventory_table.selectionModel().selectedRows()
-        if not selected: return
-        product_id = self.inventory_table.item(selected[0].row(), 0).data(Qt.ItemDataRole.UserRole)
-        product = self.connection.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
-        if not product: return
-        self.product_id_label.setText(f"ID: {product['id']}"); self.product_id_label.setProperty("product_id", product["id"])
-        self.barcode_input.setText(product["barcode"] or ""); self.item_name_input.setText(product["name"]); self.category_input.setCurrentText(product["category"])
-        self.location_input.setText(product["location"] or ""); self.brand_input.setText(product["brand"] or ""); self.supplier_name_input.setText(product["supplier_name"] or ""); self.supplier_phone_input.setText(product["supplier_phone"] or "")
-        self.buy_price_input.setValue(float(product["buy_price"])); self.retail_price_input.setValue(float(product["retail_price"])); self.wholesale_price_input.setValue(float(product["wholesale_price"])); self._update_visual_discount(); self.stock_input.setValue(float(product["stock"])); self.minimum_alert_input.setValue(float(product["min_stock_alert"] if "min_stock_alert" in product.keys() else (product["minimum_alert_level"] if "minimum_alert_level" in product.keys() else 0)))
+        self._selected_product_id = None
+        if selected:
+            self._selected_product_id = self.inventory_table.item(
+                selected[0].row(), 0
+            ).data(Qt.ItemDataRole.UserRole)
 
     def _values(self) -> dict:
-        return {"barcode": self.barcode_input.text().strip(), "name": self.item_name_input.text().strip(), "category": self.category_input.currentText().strip() or "General", "location": self.location_input.text().strip() or None, "brand": self.brand_input.text().strip(), "supplier_name": self.supplier_name_input.text().strip(), "supplier_phone": self.supplier_phone_input.text().strip(), "buy": self.buy_price_input.value(), "retail": self.retail_price_input.value(), "wholesale": self.wholesale_price_input.value(), "stock": self.stock_input.value(), "minimum": self.minimum_alert_input.value()}
+        fields = self.product_form_fields
+        return {
+            "barcode": fields["barcode"].text().strip(),
+            "name": fields["name"].text().strip(),
+            "category": fields["category"].currentText().strip() or "General",
+            "location": fields["location"].text().strip() or None,
+            "brand": fields["brand"].text().strip(),
+            "supplier_name": fields["supplier_name"].text().strip(),
+            "supplier_phone": fields["supplier_phone"].text().strip(),
+            "buy": fields["buy"].value(),
+            "retail": fields["retail"].value(),
+            "wholesale": fields["wholesale"].value(),
+            "stock": fields["stock"].value(),
+            "minimum": fields["minimum"].value(),
+        }
 
     def _duplicate_barcode(self, barcode: str, excluded_id: int | None = None) -> bool:
         if not self._database_available():
@@ -750,163 +865,103 @@ class InventoryWindow(QWidget):
     def add_item(self) -> None:
         if not self._database_available():
             return
+        self._show_product_dialog()
+
+    def _show_product_dialog(self, product: sqlite3.Row | None = None) -> None:
+        dialog = self._create_product_dialog(product)
+        try:
+            dialog.exec()
+        finally:
+            self.product_form_fields = {}
+
+    def _save_product(self, dialog: QDialog, product: sqlite3.Row | None = None) -> None:
+        if not self._database_available():
+            return
         values = self._values()
         if not values["barcode"]:
-            try:
-                values["barcode"] = self._generate_unique_barcode()
-                self.barcode_input.setText(values["barcode"])
-            except RuntimeError as exc:
-                QMessageBox.critical(self, "Barcode Error", str(exc))
-                return
-        if not self._validate_values(values): return
+            if product is None:
+                try:
+                    values["barcode"] = self._generate_unique_barcode()
+                    self.product_form_fields["barcode"].setText(values["barcode"])
+                except RuntimeError as exc:
+                    QMessageBox.critical(self, "Barcode Error", str(exc))
+                    return
+        product_id = product["id"] if product is not None else None
+        if not self._validate_values(values, product_id):
+            return
         try:
             with self.connection:
-                self.connection.execute(
-                    "INSERT INTO products(barcode,name,category,location,brand,supplier_name,supplier_phone,buy_price,retail_price,wholesale_price,stock,minimum_alert_level,min_stock_alert) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (values["barcode"], values["name"], values["category"], values["location"], values["brand"], values["supplier_name"], values["supplier_phone"], values["buy"], values["retail"], values["wholesale"], values["stock"], values["minimum"], values["minimum"]) 
-                )
+                if product_id is None:
+                    self.connection.execute(
+                        "INSERT INTO products(barcode,name,category,location,brand,supplier_name,supplier_phone,buy_price,retail_price,wholesale_price,stock,minimum_alert_level,min_stock_alert) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (values["barcode"], values["name"], values["category"], values["location"], values["brand"], values["supplier_name"], values["supplier_phone"], values["buy"], values["retail"], values["wholesale"], values["stock"], values["minimum"], values["minimum"]),
+                    )
+                else:
+                    self.connection.execute(
+                        "UPDATE products SET barcode=?,name=?,category=?,location=?,brand=?,supplier_name=?,supplier_phone=?,buy_price=?,retail_price=?,wholesale_price=?,stock=?,minimum_alert_level=?,min_stock_alert=? WHERE id=?",
+                        (values["barcode"] or None, values["name"], values["category"], values["location"], values["brand"], values["supplier_name"], values["supplier_phone"], values["buy"], values["retail"], values["wholesale"], values["stock"], values["minimum"], values["minimum"], product_id),
+                    )
             if hasattr(self, "db_manager"):
                 self.db_manager.invalidate_catalog_cache()
         except sqlite3.Error as error:
-            QMessageBox.critical(self, "Save Error", f"Could not add item.\n{error}")
+            action = "add" if product_id is None else "update"
+            title = "Save Error" if product_id is None else "Update Error"
+            QMessageBox.critical(self, title, f"Could not {action} item.\n{error}")
             return
-        self.clear_product_form(); self.load_categories(); self._refresh_product_cache(); self.load_inventory()
+        self.clear_product_form()
+        self.load_categories()
+        self._refresh_product_cache()
+        self.load_inventory()
+        dialog.accept()
 
     def update_selected_item(self) -> None:
         if not self._database_available():
             return
-        product_id = self.product_id_label.property("product_id")
-        if product_id is None: QMessageBox.warning(self, "No Product Selected", "Select an inventory item before updating it."); return
-        values = self._values()
-        if not self._validate_values(values, product_id): return
-        try:
-            with self.connection: self.connection.execute("UPDATE products SET barcode=?,name=?,category=?,location=?,brand=?,supplier_name=?,supplier_phone=?,buy_price=?,retail_price=?,wholesale_price=?,stock=?,minimum_alert_level=?,min_stock_alert=? WHERE id=?", (values["barcode"] or None, values["name"], values["category"], values["location"], values["brand"], values["supplier_name"], values["supplier_phone"], values["buy"], values["retail"], values["wholesale"], values["stock"], values["minimum"], values["minimum"], product_id))
-            if hasattr(self, "db_manager"):
-                self.db_manager.invalidate_catalog_cache()
-        except sqlite3.Error as error: QMessageBox.critical(self, "Update Error", f"Could not update item.\n{error}"); return
-        self.clear_product_form(); self.load_categories(); self._refresh_product_cache(); self.load_inventory()
+        product_id = self._selected_product_id
+        if product_id is None:
+            QMessageBox.warning(self, "No Product Selected", "Select an inventory item before updating it.")
+            return
+        product = self.connection.execute(
+            "SELECT * FROM products WHERE id=?",
+            (product_id,),
+        ).fetchone()
+        if product is None:
+            QMessageBox.warning(self, "Product Not Found", "The selected inventory item no longer exists.")
+            self.clear_product_form()
+            return
+        self._show_product_dialog(product)
 
     def delete_selected_item(self) -> None:
         if not self._database_available():
             return
-        product_id = self.product_id_label.property("product_id")
-        if product_id is None: QMessageBox.warning(self, "No Product Selected", "Select an inventory item before deleting it."); return
-        if QMessageBox.question(self, "Delete Item", "Are you sure you want to permanently delete the selected item?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes: return
+        product_id = self._selected_product_id
+        if product_id is None:
+            QMessageBox.warning(self, "No Product Selected", "Select an inventory item before deleting it.")
+            return
+        if QMessageBox.question(self, "Delete Item", "Are you sure you want to permanently delete the selected item?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
         try:
-            with self.connection: self.connection.execute("DELETE FROM products WHERE id=?", (product_id,))
+            with self.connection:
+                self.connection.execute("DELETE FROM products WHERE id=?", (product_id,))
             if hasattr(self, "db_manager"):
                 self.db_manager.invalidate_catalog_cache()
-        except sqlite3.Error as error: QMessageBox.critical(self, "Delete Error", f"Could not delete item.\n{error}"); return
-        self.clear_product_form(); self.load_categories(); self._refresh_product_cache(); self.load_inventory()
+        except sqlite3.Error as error:
+            QMessageBox.critical(self, "Delete Error", f"Could not delete item.\n{error}")
+            return
+        self.clear_product_form()
+        self.load_categories()
+        self._refresh_product_cache()
+        self.load_inventory()
 
     def clear_product_form(self) -> None:
-        current_category = self.category_input.currentText().strip() or "General"
-        self.inventory_table.clearSelection(); self.product_id_label.setText("New Product"); self.product_id_label.setProperty("product_id", None)
-        self.barcode_input.clear(); self.item_name_input.clear(); self.category_input.setCurrentText(current_category); self.location_input.clear(); self.brand_input.clear(); self.supplier_name_input.clear(); self.supplier_phone_input.clear()
-        for box in (self.buy_price_input, self.retail_price_input, self.wholesale_price_input, self.stock_input, self.minimum_alert_input): box.setValue(0)
-        self.barcode_input.setFocus()
+        self.inventory_table.clearSelection()
+        self._selected_product_id = None
 
     def load_alerts(self) -> None:
         if not self._database_available():
             return
         products = self.connection.execute("SELECT * FROM products WHERE stock <= 0 OR (minimum_alert_level > 0 AND stock <= minimum_alert_level) ORDER BY stock ASC, name COLLATE NOCASE").fetchall()
         self._populate_product_table(self.alerts_table, products)
-
-    def load_bundle_products(self) -> None:
-        if not self._database_available():
-            return
-        selected = {}
-        for row in range(self.bundle_products_table.rowCount()):
-            checkbox, product = self.bundle_products_table.item(row, 0), self.bundle_products_table.item(row, 1)
-            if checkbox and checkbox.checkState() == Qt.CheckState.Checked: selected[product.data(Qt.ItemDataRole.UserRole)] = self.bundle_products_table.cellWidget(row, 4).value()
-        products = self.connection.execute("SELECT id,barcode,name,category FROM products ORDER BY name COLLATE NOCASE").fetchall(); self.bundle_products_table.setRowCount(0)
-        for product in products:
-            row = self.bundle_products_table.rowCount(); self.bundle_products_table.insertRow(row)
-            include = QTableWidgetItem(); include.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable); include.setCheckState(Qt.CheckState.Checked if product["id"] in selected else Qt.CheckState.Unchecked)
-            code = QTableWidgetItem(product["barcode"] or f"ID-{product['id']}"); code.setData(Qt.ItemDataRole.UserRole, product["id"])
-            quantity = self._number_input(0.01); quantity.setValue(selected.get(product["id"], 1))
-            self.bundle_products_table.setItem(row, 0, include); self.bundle_products_table.setItem(row, 1, code); self.bundle_products_table.setItem(row, 2, QTableWidgetItem(product["name"])); self.bundle_products_table.setItem(row, 3, QTableWidgetItem(product["category"])); self.bundle_products_table.setCellWidget(row, 4, quantity)
-
-    def load_syllabus_bundles(self) -> None:
-        if not self._database_available() or not hasattr(self, "saved_bundles_table"):
-            return
-        rows = self.connection.execute("SELECT id, name, created_at FROM syllabus_bundles ORDER BY created_at DESC, name COLLATE NOCASE").fetchall()
-        self.saved_bundles_table.setRowCount(0)
-        for bundle in rows:
-            row = self.saved_bundles_table.rowCount(); self.saved_bundles_table.insertRow(row)
-            item_count = self.connection.execute("SELECT COUNT(*) AS count FROM syllabus_bundle_items WHERE bundle_id=?", (bundle["id"],)).fetchone()["count"]
-            name_item = QTableWidgetItem(bundle["name"])
-            name_item.setData(Qt.ItemDataRole.UserRole, bundle["id"])
-            self.saved_bundles_table.setItem(row, 0, name_item)
-            self.saved_bundles_table.setItem(row, 1, QTableWidgetItem(str(item_count)))
-            self.saved_bundles_table.setItem(row, 2, QTableWidgetItem(bundle["created_at"]))
-            
-            delete_button = QPushButton("Delete")
-            delete_button.setObjectName("dangerButton")
-            delete_button.clicked.connect(lambda _, b_id=bundle["id"]: self.delete_syllabus_bundle(b_id))
-            self.saved_bundles_table.setCellWidget(row, 3, delete_button)
-
-        self.saved_bundles_table.resizeColumnsToContents()
-
-    def delete_syllabus_bundle(self, bundle_id: int) -> None:
-        if not self._database_available():
-            return
-        
-        bundle_name = self.connection.execute("SELECT name FROM syllabus_bundles WHERE id=?", (bundle_id,)).fetchone()["name"]
-        if QMessageBox.question(self, "Delete Syllabus Bundle", f"Are you sure you want to delete the syllabus bundle '{bundle_name}'?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-            return
-            
-        try:
-            with self.connection:
-                self.connection.execute("DELETE FROM syllabus_bundles WHERE id=?", (bundle_id,))
-        except sqlite3.Error as error:
-            QMessageBox.critical(self, "Delete Error", f"Could not delete syllabus bundle.\n{error}")
-            return
-            
-        self.load_syllabus_bundles()
-        self.clear_bundle_form()
-        QMessageBox.information(self, "Bundle Deleted", f"Syllabus bundle '{bundle_name}' has been deleted successfully.")
-
-    def _load_selected_bundle_from_table(self) -> None:
-        if not self._database_available() or not hasattr(self, "saved_bundles_table"):
-            return
-        selected_rows = self.saved_bundles_table.selectionModel().selectedRows()
-        if not selected_rows:
-            return
-        bundle_id = self.saved_bundles_table.item(selected_rows[0].row(), 0).data(Qt.ItemDataRole.UserRole)
-        bundle_items = self.connection.execute("SELECT product_id, quantity FROM syllabus_bundle_items WHERE bundle_id=?", (bundle_id,)).fetchall()
-        selected_quantities = {row["product_id"]: float(row["quantity"]) for row in bundle_items}
-        self.bundle_name_input.setText(self.connection.execute("SELECT name FROM syllabus_bundles WHERE id=?", (bundle_id,)).fetchone()["name"])
-        for row in range(self.bundle_products_table.rowCount()):
-            product_id = self.bundle_products_table.item(row, 1).data(Qt.ItemDataRole.UserRole)
-            is_selected = product_id in selected_quantities
-            self.bundle_products_table.item(row, 0).setCheckState(Qt.CheckState.Checked if is_selected else Qt.CheckState.Unchecked)
-            if is_selected:
-                self.bundle_products_table.cellWidget(row, 4).setValue(selected_quantities[product_id])
-            else:
-                self.bundle_products_table.cellWidget(row, 4).setValue(1)
-
-    def save_syllabus_bundle(self) -> None:
-        if not self._database_available():
-            return
-        name = self.bundle_name_input.text().strip()
-        if not name: QMessageBox.warning(self, "Bundle Name Required", "Enter a name for the syllabus bundle."); return
-        items = [(self.bundle_products_table.item(row, 1).data(Qt.ItemDataRole.UserRole), self.bundle_products_table.cellWidget(row, 4).value()) for row in range(self.bundle_products_table.rowCount()) if self.bundle_products_table.item(row, 0).checkState() == Qt.CheckState.Checked]
-        if not items: QMessageBox.warning(self, "Books Required", "Select at least one existing book or item for this bundle."); return
-        try:
-            with self.connection:
-                existing = self.connection.execute("SELECT id FROM syllabus_bundles WHERE name=?", (name,)).fetchone()
-                bundle_id = existing["id"] if existing else self.connection.execute("INSERT INTO syllabus_bundles(name) VALUES(?)", (name,)).lastrowid
-                if existing: self.connection.execute("DELETE FROM syllabus_bundle_items WHERE bundle_id=?", (bundle_id,))
-                self.connection.executemany("INSERT INTO syllabus_bundle_items(bundle_id,product_id,quantity) VALUES(?,?,?)", [(bundle_id, product_id, quantity) for product_id, quantity in items])
-        except sqlite3.Error as error: QMessageBox.critical(self, "Bundle Save Error", f"Could not save syllabus bundle.\n{error}"); return
-        self.load_syllabus_bundles()
-        QMessageBox.information(self, "Bundle Saved", f'"{name}" has been saved successfully.'); self.clear_bundle_form()
-
-    def clear_bundle_form(self) -> None:
-        self.bundle_name_input.clear()
-        for row in range(self.bundle_products_table.rowCount()): self.bundle_products_table.item(row, 0).setCheckState(Qt.CheckState.Unchecked); self.bundle_products_table.cellWidget(row, 4).setValue(1)
-
 
 if __name__ == "__main__":
     import sys

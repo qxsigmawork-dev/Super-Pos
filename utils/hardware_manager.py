@@ -479,6 +479,20 @@ class HardwareManager:
 
             printer_name = printer.printerName() if hasattr(printer, 'printerName') else printer_label
             printer.setCopyCount(1)
+            label_width_mm = float(label_width_mm)
+            label_height_mm = float(label_height_mm)
+            if label_width_mm <= 0 or label_height_mm <= 0:
+                raise ValueError("Label width and height must be positive.")
+            printer.setPageSize(QPageSize(
+                QSizeF(label_width_mm, label_height_mm),
+                QPageSize.Unit.Millimeter,
+                f"Label {label_width_mm:g} x {label_height_mm:g} mm",
+            ))
+            printer.setPageOrientation(
+                QPageLayout.Orientation.Landscape
+                if label_width_mm > label_height_mm
+                else QPageLayout.Orientation.Portrait
+            )
             printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
             printer.setFullPage(True)
 
@@ -488,23 +502,25 @@ class HardwareManager:
                 QMessageBox.critical(None, "Print Error", "Could not start painting on the selected printer. It might be offline or misconfigured.")
                 return False, ""
             try:
-                full_rect = printer.pageRect(QPrinter.Unit.DevicePixel).toRect()
+                full_rect = printer.paperRect(QPrinter.Unit.DevicePixel).toRect()
                 if full_rect.width() <= 0 or full_rect.height() <= 0:
                     QMessageBox.critical(None, "Print Error", "The Windows printer returned an invalid native page size.")
                     return False, ""
-                max_w = max(1, full_rect.width() - 4)
-                max_h = max(1, int(full_rect.height() * 0.90))
+                dpi = printer.resolution() if printer.resolution() > 0 else 203
+                target_w = max(1, int(round(label_width_mm * dpi / 25.4)))
+                target_h = max(1, int(round(label_height_mm * dpi / 25.4)))
+                print_pixmap = preview_pixmap.scaled(
+                    target_w,
+                    target_h,
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
                 for copy_index in range(copies):
                     if copy_index > 0:
-                        printer.newPage()
-                    if preview_pixmap and not preview_pixmap.isNull():
-                        scaled_pixmap = preview_pixmap.scaled(
-                            max_w,
-                            max_h,
-                            Qt.AspectRatioMode.KeepAspectRatio,
-                            Qt.TransformationMode.SmoothTransformation,
-                        )
-                        painter.drawPixmap(2, 2, scaled_pixmap)
+                        if not printer.newPage():
+                            raise RuntimeError("The printer could not start the next label page.")
+                    if print_pixmap and not print_pixmap.isNull():
+                        painter.drawPixmap(0, 0, print_pixmap)
                     else:
                         QMessageBox.critical(None, "Print Error", "The sticker preview image is unavailable for printing.")
                         return False, ""
