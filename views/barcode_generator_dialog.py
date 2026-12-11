@@ -6,6 +6,7 @@ Two-panel layout: Product selection (Left 30%) and Live Preview/Form/Settings (R
 """
 
 import io
+import math
 import os
 import random
 import re
@@ -17,11 +18,13 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QImage,
     QPageLayout,
     QPageSize,
     QPainter,
     QPen,
     QPixmap,
+    QTransform,
 )
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter, QPrinterInfo
 from PySide6.QtWidgets import (
@@ -30,6 +33,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFrame,
     QGraphicsDropShadowEffect,
     QGridLayout,
@@ -48,6 +52,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from utils.label_print_diagnostics import write_label_print_diagnostic
+
+try:
+    import win32print
+except ImportError:
+    win32print = None
 
 # Optional barcode backend
 try:
@@ -106,14 +116,34 @@ def match_printer_page_size(printer_info: QPrinterInfo, width_mm: float, height_
         if diff < min_diff:
             min_diff = diff
             best_ps = ps
-        diff_r = abs(sz.width() - height_mm) + abs(sz.height() - width_mm)
-        if diff_r < min_diff:
-            min_diff = diff_r
-            best_ps = ps
 
-    if best_ps and min_diff <= 2.5:
+    # A form with swapped width/length is not interchangeable: selecting it
+    # and then applying Landscape can rotate the custom media a second time.
+    if best_ps and min_diff <= 0.5:
         return best_ps
     return QPageSize(QSizeF(width_mm, height_mm), QPageSize.Unit.Millimeter)
+
+
+def _page_size_for_orientation(
+    printer_info: Optional[QPrinterInfo], width_mm: float, height_mm: float
+) -> QPageSize:
+    """Return the portrait-base form Qt requires before applying orientation."""
+    base_width, base_height = sorted((float(width_mm), float(height_mm)))
+    if printer_info is not None and not printer_info.isNull():
+        best_page = None
+        best_diff = float("inf")
+        for candidate in printer_info.supportedPageSizes():
+            size = candidate.size(QPageSize.Unit.Millimeter)
+            diff = abs(float(size.width()) - base_width) + abs(float(size.height()) - base_height)
+            if diff < best_diff:
+                best_page, best_diff = candidate, diff
+        if best_page is not None and best_diff <= 0.5:
+            return best_page
+    return QPageSize(
+        QSizeF(base_width, base_height),
+        QPageSize.Unit.Millimeter,
+        f"Label {width_mm:g} x {height_mm:g} mm",
+    )
 
 
 class StickerPreviewWidget(QLabel):
@@ -175,9 +205,9 @@ class StickerPreviewWidget(QLabel):
             target_h = max_h
             target_w = int(target_h * aspect)
 
-        # Enforce minimum display limits
-        target_w = max(140, min(max_w, target_w))
-        target_h = max(90, min(max_h, target_h))
+        # Keep the preview aspect ratio exact, including portrait label sizes.
+        target_w = max(1, min(max_w, target_w))
+        target_h = max(1, min(max_h, target_h))
 
         self.setFixedSize(target_w, target_h)
         self.redraw_sticker()
@@ -196,7 +226,7 @@ class StickerPreviewWidget(QLabel):
         price_font: int,
         secret_font: int,
         show_secret: bool,
-    ) -> None:
+    ) -> bool:
         """Update all live data and adjustment settings."""
         self.properties["shop_name"] = shop_name.strip() or "SUPERPOS"
         self.properties["product_name"] = product_name.strip() or "Product Name"
@@ -317,6 +347,30 @@ class StickerPreviewWidget(QLabel):
             price_px = max(7, int(price_px * fit_ratio))
             total_blocks_h = (h_shop + h_prod + bc_h + h_sku + h_price) * scale
 
+        render_metrics = {
+            "canvas_px": [w, h],
+            "reference_canvas_px": [ref_w, ref_h],
+            "scale": scale,
+            "font_controls_pt": {
+                "shop": shop_pt,
+                "product": prod_pt,
+                "price": price_pt,
+                "secret": secret_pt,
+            },
+            "font_px": {
+                "shop": max(5, round(shop_px * scale)),
+                "product": max(6, round(prod_px * scale)),
+                "sku": max(5, round(sku_px * scale)),
+                "price": max(7, round(price_px * scale)),
+                "secret_control": max(5, round(secret_px * scale)),
+                "secret_text": max(7, round(price_px * scale)) if show_secret and secret_code else None,
+            },
+        }
+        if is_print:
+            self.last_print_render_metrics = render_metrics
+        else:
+            self.last_preview_render_metrics = render_metrics
+
         # Calculate margins for perfect vertical centering with zero overflow risk
         rem_space = max(0.0, h - total_blocks_h)
         top_margin = max(1.0, rem_space * 0.15)
@@ -327,7 +381,7 @@ class StickerPreviewWidget(QLabel):
         rect_shop = QRectF(ox, cur_y, w, h_shop * scale)
         painter.setPen(QColor("#000000") if is_print else QColor("#0F172A"))
         f_shop = QFont("Segoe UI")
-        f_shop.setPixelSize(max(5, int(shop_px * scale)))
+        f_shop.setPixelSize(max(5, round(shop_px * scale)))
         f_shop.setBold(True)
         painter.setFont(f_shop)
         painter.drawText(rect_shop, Qt.AlignmentFlag.AlignCenter, shop_text)
@@ -337,7 +391,7 @@ class StickerPreviewWidget(QLabel):
         rect_prod = QRectF(ox + (4 * scale), cur_y, w - (8 * scale), h_prod * scale)
         painter.setPen(QColor("#000000") if is_print else QColor("#1E293B"))
         f_prod = QFont("Segoe UI")
-        f_prod.setPixelSize(max(6, int(prod_px * scale)))
+        f_prod.setPixelSize(max(6, round(prod_px * scale)))
         f_prod.setBold(True)
         painter.setFont(f_prod)
         painter.drawText(rect_prod, Qt.AlignmentFlag.AlignCenter, prod_text)
@@ -366,7 +420,17 @@ class StickerPreviewWidget(QLabel):
                 )
                 bc_pix = QPixmap()
                 if bc_pix.loadFromData(buf.getvalue()):
-                    painter.drawPixmap(rect_bc.toRect(), bc_pix)
+                    transform = (
+                        Qt.TransformationMode.FastTransformation
+                        if is_print
+                        else Qt.TransformationMode.SmoothTransformation
+                    )
+                    scaled_barcode = bc_pix.scaled(
+                        rect_bc.size().toSize(),
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        transform,
+                    )
+                    painter.drawPixmap(rect_bc.toRect(), scaled_barcode)
                     barcode_drawn = True
             except Exception:
                 barcode_drawn = False
@@ -391,7 +455,7 @@ class StickerPreviewWidget(QLabel):
         rect_sku = QRectF(ox, cur_y, w, h_sku * scale)
         painter.setPen(QColor("#000000") if is_print else QColor("#475569"))
         f_sku = QFont("Consolas")
-        f_sku.setPixelSize(max(5, int(sku_px * scale)))
+        f_sku.setPixelSize(max(5, round(sku_px * scale)))
         f_sku.setBold(True)
         painter.setFont(f_sku)
         painter.drawText(rect_sku, Qt.AlignmentFlag.AlignCenter, bc_data)
@@ -401,7 +465,7 @@ class StickerPreviewWidget(QLabel):
         rect_price = QRectF(ox, cur_y, w, h_price * scale)
         painter.setPen(QColor("#000000") if is_print else QColor("#1D4ED8"))  # Solid black for thermal print
         f_price = QFont("Segoe UI")
-        f_price.setPixelSize(max(7, int(price_px * scale)))
+        f_price.setPixelSize(max(7, round(price_px * scale)))
         f_price.setWeight(QFont.Weight.ExtraBold)
         painter.setFont(f_price)
 
@@ -443,6 +507,7 @@ class BarcodeGeneratorDialog(QDialog):
         self._load_saved_settings()
         self._connect_signals()
         self._update_live_preview()
+        self._detect_printer_size()
 
     def _apply_theme(self) -> None:
         """Light Theme with Royal Blue accents."""
@@ -742,6 +807,11 @@ class BarcodeGeneratorDialog(QDialog):
             self.cmb_sizes.addItem(label, (w_mm, h_mm))
         preview_header_layout.addWidget(self.cmb_sizes)
 
+        self.btn_detect_size = QPushButton("Detect / Sync Size")
+        self.btn_detect_size.setObjectName("actionBtnSecondary")
+        self.btn_detect_size.setToolTip("Read the selected printer's active label media size")
+        preview_header_layout.addWidget(self.btn_detect_size)
+
         scroll_layout.addLayout(preview_header_layout)
 
         # Live Preview Visual Stage (Simulating physical sticker)
@@ -755,6 +825,10 @@ class BarcodeGeneratorDialog(QDialog):
         # Visually Resizing Sticker Widget
         self.preview_widget = StickerPreviewWidget(self)
         preview_stage_layout.addWidget(self.preview_widget)
+        self.lbl_size_status = QLabel("Using saved or selected sticker size.")
+        self.lbl_size_status.setStyleSheet("color: #64748B; font-size: 11px;")
+        self.lbl_size_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview_stage_layout.addWidget(self.lbl_size_status)
 
         scroll_layout.addWidget(self.preview_stage)
 
@@ -941,10 +1015,27 @@ class BarcodeGeneratorDialog(QDialog):
         self.spn_copies.setFixedWidth(80)
         self.txt_qty = self.spn_copies
 
+        lbl_x_offset = QLabel("X offset (mm):")
+        lbl_x_offset.setStyleSheet("color: #475569; font-size: 11px; font-weight: 600;")
+        self.spn_x_offset = QDoubleSpinBox()
+        self.spn_x_offset.setRange(-10.0, 10.0)
+        self.spn_x_offset.setDecimals(1)
+        self.spn_x_offset.setSingleStep(0.5)
+        self.spn_x_offset.setValue(
+            1.0 if "label" in self.cmb_printers.currentText().lower() else 0.0
+        )
+        self.spn_x_offset.setSuffix(" mm")
+        self.spn_x_offset.setToolTip("Shift print right (+) or left (-) to compensate for printer head alignment")
+        self.spn_x_offset.setFixedWidth(88)
+
         self.chk_show_dialog = QCheckBox("Show Dialog")
         self.chk_show_dialog.setStyleSheet("color: #475569; font-size: 11px; font-weight: 600;")
         self.chk_show_dialog.setToolTip("Open system print dialog before printing (Direct print is recommended for thermal labels)")
         self.chk_show_dialog.setChecked(False)
+
+        self.chk_rotate_label = QCheckBox("Rotate 180°")
+        self.chk_rotate_label.setToolTip("Rotate artwork for label printers that feed labels upside down")
+        self.chk_rotate_label.setChecked("label" in self.cmb_printers.currentText().lower())
 
         self.btn_print = QPushButton("🖨️ Print Stickers")
         self.btn_print.setObjectName("btnPrintStickers")
@@ -955,7 +1046,10 @@ class BarcodeGeneratorDialog(QDialog):
         print_bar.addWidget(self.cmb_printers)
         print_bar.addWidget(lbl_copies)
         print_bar.addWidget(self.spn_copies)
+        print_bar.addWidget(lbl_x_offset)
+        print_bar.addWidget(self.spn_x_offset)
         print_bar.addWidget(self.chk_show_dialog)
+        print_bar.addWidget(self.chk_rotate_label)
         print_bar.addWidget(self.btn_print, 1)
 
         right_layout.addLayout(print_bar)
@@ -992,6 +1086,11 @@ class BarcodeGeneratorDialog(QDialog):
         self.spn_price_font.valueChanged.connect(self._on_adjustment_changed)
         self.spn_secret_font.valueChanged.connect(self._on_adjustment_changed)
         self.chk_show_secret.toggled.connect(self._on_adjustment_changed)
+
+        self.cmb_printers.currentIndexChanged.connect(self._on_printer_changed)
+        self.spn_x_offset.valueChanged.connect(lambda _value: self._save_settings())
+        self.chk_rotate_label.toggled.connect(lambda _checked: self._save_settings())
+        self.btn_detect_size.clicked.connect(self._detect_printer_size)
 
         # Print Trigger
         self.btn_print.clicked.connect(self._execute_print)
@@ -1090,6 +1189,92 @@ class BarcodeGeneratorDialog(QDialog):
 
         self._save_settings()
 
+    def _on_printer_changed(self, _index: int) -> None:
+        settings = QSettings("SuperPOS", "BarcodeLabelStudio")
+        default_offset = 1.0 if "label" in self.cmb_printers.currentText().lower() else 0.0
+        offset = settings.value(
+            f"horizontal_offset_mm/{self.cmb_printers.currentText()}",
+            default_offset,
+        )
+        try:
+            self.spn_x_offset.setValue(float(offset))
+        except (TypeError, ValueError):
+            self.spn_x_offset.setValue(default_offset)
+        rotation = settings.value(
+            f"rotate_180/{self.cmb_printers.currentText()}",
+            "label" in self.cmb_printers.currentText().lower(),
+        )
+        if isinstance(rotation, str):
+            rotation = rotation.lower() in ("true", "1")
+        self.chk_rotate_label.setChecked(bool(rotation))
+        self._save_settings()
+        self._detect_printer_size()
+
+    def _detect_printer_size(self) -> None:
+        """Sync a plausible active media size while retaining saved/preset size on failure."""
+        info = self.cmb_printers.currentData() if hasattr(self, "cmb_printers") else None
+        if not isinstance(info, QPrinterInfo) or info.isNull():
+            self.lbl_size_status.setText("Printer media size unavailable; keeping the saved sticker size.")
+            return
+
+        dimensions = None
+        source = ""
+        if win32print is not None:
+            handle = None
+            try:
+                handle = win32print.OpenPrinter(info.printerName())
+                devmode = win32print.GetPrinter(handle, 2).get("pDevMode")
+                if devmode is not None:
+                    # DEVMODE paper width/length are in tenths of a millimeter.
+                    width = float(getattr(devmode, "PaperWidth", 0) or 0) / 10.0
+                    height = float(getattr(devmode, "PaperLength", 0) or 0) / 10.0
+                    if 10 <= width <= 250 and 10 <= height <= 300:
+                        dimensions = (width, height)
+                        source = "Windows printer settings"
+            except Exception:
+                pass
+            finally:
+                if handle is not None:
+                    try:
+                        win32print.ClosePrinter(handle)
+                    except Exception:
+                        pass
+
+        if dimensions is None:
+            try:
+                page = info.defaultPageSize()
+                size = page.size(QPageSize.Unit.Millimeter)
+                width, height = float(size.width()), float(size.height())
+                # Avoid interpreting a generic office form as calibrated label media.
+                if 10 <= width <= 250 and 10 <= height <= 300 and width * height < 18000:
+                    dimensions = (width, height)
+                    source = "printer driver"
+            except Exception:
+                pass
+
+        if dimensions is None:
+            self.lbl_size_status.setText(
+                "This driver does not expose calibrated label media; keeping the saved/preset size."
+            )
+            return
+
+        width, height = dimensions
+        self._select_or_add_size(width, height)
+        self.lbl_size_status.setText(f"Synced {width:g} × {height:g} mm from {source}.")
+        self._save_settings()
+
+    def _select_or_add_size(self, width: float, height: float) -> None:
+        for index in range(self.cmb_sizes.count()):
+            size = self.cmb_sizes.itemData(index)
+            if size and abs(float(size[0]) - width) < 0.6 and abs(float(size[1]) - height) < 0.6:
+                self.cmb_sizes.setCurrentIndex(index)
+                return
+            if size and abs(float(size[0]) - height) < 0.6 and abs(float(size[1]) - width) < 0.6:
+                self.cmb_sizes.setCurrentIndex(index)
+                return
+        self.cmb_sizes.addItem(f"Printer media ({width:g} × {height:g} mm)", (width, height))
+        self.cmb_sizes.setCurrentIndex(self.cmb_sizes.count() - 1)
+
     def _on_adjustment_changed(self) -> None:
         """Updates live preview and persists adjustments to QSettings."""
         self._update_live_preview()
@@ -1173,6 +1358,10 @@ class BarcodeGeneratorDialog(QDialog):
         """Saves current sticker size and 6 adjustment values to QSettings."""
         settings = QSettings("SuperPOS", "BarcodeLabelStudio")
         settings.setValue("size_index", self.cmb_sizes.currentIndex())
+        size = self.cmb_sizes.currentData()
+        if size:
+            settings.setValue("label_width_mm", float(size[0]))
+            settings.setValue("label_height_mm", float(size[1]))
         settings.setValue("barcode_width", self.spn_barcode_w.value())
         settings.setValue("barcode_height", self.spn_barcode_h.value())
         settings.setValue("shop_font_size", self.spn_shop_font.value())
@@ -1184,6 +1373,16 @@ class BarcodeGeneratorDialog(QDialog):
             settings.setValue("printer_name", self.cmb_printers.currentText())
         if hasattr(self, "chk_show_dialog"):
             settings.setValue("show_dialog", self.chk_show_dialog.isChecked())
+        if hasattr(self, "chk_rotate_label") and self.cmb_printers.currentText():
+            settings.setValue(
+                f"rotate_180/{self.cmb_printers.currentText()}",
+                self.chk_rotate_label.isChecked(),
+            )
+        if hasattr(self, "spn_x_offset") and self.cmb_printers.currentText():
+            settings.setValue(
+                f"horizontal_offset_mm/{self.cmb_printers.currentText()}",
+                self.spn_x_offset.value(),
+            )
 
     def _load_saved_settings(self) -> None:
         """Loads and restores saved sticker size and adjustment values."""
@@ -1193,6 +1392,13 @@ class BarcodeGeneratorDialog(QDialog):
         size_idx = int(settings.value("size_index", 0))
         if 0 <= size_idx < self.cmb_sizes.count():
             self.cmb_sizes.setCurrentIndex(size_idx)
+        try:
+            saved_width = float(settings.value("label_width_mm", 0) or 0)
+            saved_height = float(settings.value("label_height_mm", 0) or 0)
+            if saved_width > 0 and saved_height > 0:
+                self._select_or_add_size(saved_width, saved_height)
+        except (TypeError, ValueError):
+            pass
 
         # Restore printer selection
         saved_printer = str(settings.value("printer_name", ""))
@@ -1207,6 +1413,25 @@ class BarcodeGeneratorDialog(QDialog):
             if isinstance(saved_dialog, str):
                 saved_dialog = saved_dialog.lower() in ("true", "1")
             self.chk_show_dialog.setChecked(bool(saved_dialog))
+        if hasattr(self, "chk_rotate_label"):
+            rotation = settings.value(
+                f"rotate_180/{self.cmb_printers.currentText()}",
+                self.chk_rotate_label.isChecked(),
+            )
+            if isinstance(rotation, str):
+                rotation = rotation.lower() in ("true", "1")
+            self.chk_rotate_label.setChecked(bool(rotation))
+        if hasattr(self, "spn_x_offset"):
+            default_offset = 1.0 if "label" in self.cmb_printers.currentText().lower() else 0.0
+            try:
+                self.spn_x_offset.setValue(
+                    float(settings.value(
+                        f"horizontal_offset_mm/{self.cmb_printers.currentText()}",
+                        default_offset,
+                    ))
+                )
+            except (TypeError, ValueError):
+                self.spn_x_offset.setValue(default_offset)
 
         # Restore the 6 adjustment controls
         self.spn_barcode_w.setValue(int(settings.value("barcode_width", 180)))
@@ -1232,6 +1457,63 @@ class BarcodeGeneratorDialog(QDialog):
     # =========================================================================
     # LABEL PRINTING
     # =========================================================================
+    @staticmethod
+    def _apply_label_page(
+        printer: QPrinter,
+        width_mm: float,
+        height_mm: float,
+        printer_info: Optional[QPrinterInfo] = None,
+    ) -> bool:
+        """Prefer a driver form, then fall back to Qt's custom paper/margin APIs."""
+        page = _page_size_for_orientation(printer_info, width_mm, height_mm)
+        orientation = (
+            QPageLayout.Orientation.Landscape
+            if width_mm > height_mm
+            else QPageLayout.Orientation.Portrait
+        )
+        layout = QPageLayout(
+            page,
+            orientation,
+            QMarginsF(0, 0, 0, 0),
+            QPageLayout.Unit.Millimeter,
+        )
+        if not printer.setPageLayout(layout):
+            # Some Windows drivers reject QPageLayout for custom forms even
+            # though QPrinter's legacy paper-size API accepts and spools them.
+            printer.setPageSize(page)
+            # Keep the physical width and feed length unchanged in the
+            # driver's legacy page-size API.
+            orientation_applied = printer.setPageOrientation(orientation)
+            printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+            used_legacy_fallback = True
+        else:
+            orientation_applied = True
+            used_legacy_fallback = False
+        # Label artwork is designed for the full sticker, including the
+        # printer's nominally non-printable edge. Keep the media origin stable.
+        printer.setFullPage(True)
+        if (
+            not orientation_applied
+            or printer.pageLayout().orientation() != orientation
+        ):
+            write_label_print_diagnostic(
+                path="barcode_generator_dialog",
+                event="orientation_rejected_before_spool",
+                printer=printer.printerName(),
+                requested_mm=[width_mm, height_mm],
+                base_page_mm=[page.size(QPageSize.Unit.Millimeter).width(), page.size(QPageSize.Unit.Millimeter).height()],
+                requested_orientation=orientation.name,
+                reported_orientation=printer.pageLayout().orientation().name,
+                orientation_api_result=orientation_applied,
+                paper_device_px=list(printer.paperRect(QPrinter.Unit.DevicePixel).getRect()),
+                paper_mm=list(printer.paperRect(QPrinter.Unit.Millimeter).getRect()),
+            )
+            raise RuntimeError(
+                f"The printer did not accept {orientation.name.lower()} orientation for "
+                f"the {width_mm:g} x {height_mm:g} mm sticker."
+            )
+        return used_legacy_fallback
+
     def _execute_print(self) -> None:
         """
         Print one page per label using the selected physical form dimensions.
@@ -1284,19 +1566,11 @@ class BarcodeGeneratorDialog(QDialog):
         # Configure the actual job page before rendering or submitting it.
         printer = QPrinter(target_info, QPrinter.PrinterMode.HighResolution) if target_info else QPrinter(QPrinter.PrinterMode.HighResolution)
         copies = max(1, self.spn_copies.value())
-        label_page = QPageSize(
-            QSizeF(target_w, target_h),
-            QPageSize.Unit.Millimeter,
-            f"Label {target_w:g} x {target_h:g} mm",
-        )
-        printer.setPageSize(label_page)
-        printer.setPageOrientation(
-            QPageLayout.Orientation.Landscape
-            if target_w > target_h
-            else QPageLayout.Orientation.Portrait
-        )
-        printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
-        printer.setFullPage(True)
+        try:
+            legacy_page_fallback = self._apply_label_page(printer, target_w, target_h, target_info)
+        except Exception as error:
+            QMessageBox.critical(self, "Printer Error", f"Could not configure the sticker page:\n{error}")
+            return
 
         # Optional Print Dialog (if user explicitly enabled it)
         if hasattr(self, "chk_show_dialog") and self.chk_show_dialog.isChecked():
@@ -1306,20 +1580,21 @@ class BarcodeGeneratorDialog(QDialog):
                 return
             # A print dialog can replace the form; restore the selected label
             # dimensions so its default paper size cannot leak into this job.
-            printer.setPageSize(label_page)
-            printer.setPageOrientation(
-                QPageLayout.Orientation.Landscape
-                if target_w > target_h
-                else QPageLayout.Orientation.Portrait
-            )
-            printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
-            printer.setFullPage(True)
+            try:
+                legacy_page_fallback = self._apply_label_page(printer, target_w, target_h, target_info)
+            except Exception as error:
+                QMessageBox.critical(self, "Printer Error", f"Could not restore the sticker page after the print dialog:\n{error}")
+                return
 
         # 3. Render Sticker to an Exact Pixel Image
         # Calculate exact pixels needed for selected size (e.g. 50x25mm at 203 DPI ~ 400x200 px)
         dpi = printer.resolution() if printer.resolution() > 0 else 203
-        target_width_px = max(100, int(round((target_w / 25.4) * dpi)))
-        target_height_px = max(50, int(round((target_h / 25.4) * dpi)))
+        if legacy_page_fallback:
+            self.lbl_size_status.setText(
+                f"Using driver-compatible page settings; artwork remains {target_w:g} × {target_h:g} mm."
+            )
+        target_width_px = max(1, int(round((target_w / 25.4) * dpi)))
+        target_height_px = max(1, int(round((target_h / 25.4) * dpi)))
 
         # Render sticker to exact pixel dimensions with razor-sharp vector quality
         sticker_pixmap = QPixmap(target_width_px, target_height_px)
@@ -1333,9 +1608,69 @@ class BarcodeGeneratorDialog(QDialog):
             img_painter, QRectF(0, 0, target_width_px, target_height_px), is_print=True
         )
         img_painter.end()
+        if self.chk_rotate_label.isChecked():
+            sticker_pixmap = sticker_pixmap.transformed(
+                QTransform().rotate(180), Qt.TransformationMode.FastTransformation
+            )
+
+        page_rect = printer.paperRect(QPrinter.Unit.DevicePixel).toRect()
+        if page_rect.width() <= 0 or page_rect.height() <= 0:
+            QMessageBox.critical(self, "Printer Error", "The printer returned an invalid label page size.")
+            return
+        expected_orientation = (
+            QPageLayout.Orientation.Landscape
+            if target_w > target_h
+            else QPageLayout.Orientation.Portrait
+        )
+        # Page height must not silently exceed the physical label pitch; only
+        # allow a single printer dot for pixel rounding.
+        tolerance = 1
+        if (
+            printer.pageLayout().orientation() != expected_orientation
+            or abs(page_rect.width() - target_width_px) > tolerance
+            or abs(page_rect.height() - target_height_px) > tolerance
+        ):
+            # Retry once with the exact physical media dimensions.
+            custom_page = _page_size_for_orientation(target_info, target_w, target_h)
+            printer.setPageSize(custom_page)
+            orientation_applied = printer.setPageOrientation(expected_orientation)
+            printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+            printer.setFullPage(True)
+            page_rect = printer.paperRect(QPrinter.Unit.DevicePixel).toRect()
+            if (
+                not orientation_applied
+                or printer.pageLayout().orientation() != expected_orientation
+                or page_rect.width() <= 0
+                or page_rect.height() <= 0
+                or abs(page_rect.width() - target_width_px) > tolerance
+                or abs(page_rect.height() - target_height_px) > tolerance
+            ):
+                actual_w = page_rect.width() * 25.4 / dpi
+                actual_h = page_rect.height() * 25.4 / dpi
+                write_label_print_diagnostic(
+                    path="barcode_generator_dialog",
+                    event="page_geometry_rejected",
+                    printer=printer.printerName(),
+                    requested_mm=[target_w, target_h],
+                    reported_mm=[actual_w, actual_h],
+                    requested_orientation=expected_orientation.name,
+                    reported_orientation=printer.pageLayout().orientation().name,
+                    dpi=dpi,
+                )
+                QMessageBox.critical(
+                    self,
+                    "Printer Media Orientation Mismatch",
+                    f"The driver reports {actual_w:.1f} × {actual_h:.1f} mm after applying a "
+                    f"{target_w:g} × {target_h:g} mm form, or rejected its orientation. "
+                    "The label was not sent to avoid inversion or edge clipping.",
+                )
+                return
 
         # 4. Draw exactly one label page per requested copy.
-        printer.setCopyCount(1)
+        # Submit one page and let the driver handle requested copies. Manually
+        # calling newPage() on some thermal drivers adds a gap advance between
+        # copies and is easily mistaken for an extra blank sticker.
+        printer.setCopyCount(copies)
         painter = QPainter()
         if not painter.begin(printer):
             QMessageBox.critical(
@@ -1346,16 +1681,130 @@ class BarcodeGeneratorDialog(QDialog):
             return
 
         try:
-            page_rect = printer.paperRect(QPrinter.Unit.DevicePixel).toRect()
-            if page_rect.width() <= 0 or page_rect.height() <= 0:
-                raise RuntimeError("The printer returned an invalid label page size.")
-            for copy_index in range(copies):
-                if copy_index and not printer.newPage():
-                    raise RuntimeError("The printer could not start the next label page.")
-                # Keep the raster's device-pixel dimensions. Stretching it to
-                # the driver's page rectangle can enlarge it onto neighboring
-                # labels when the driver substitutes a different media form.
-                painter.drawPixmap(0, 0, sticker_pixmap)
+            transform = painter.combinedTransform()
+            # Map each logical painter unit to printer device pixels. This
+            # avoids assuming printer coordinates are points or pixels; both
+            # vary by Qt print engine and Windows driver.
+            logical_unit_x_px = math.hypot(transform.m11(), transform.m12())
+            logical_unit_y_px = math.hypot(transform.m21(), transform.m22())
+            if logical_unit_x_px <= 0 or logical_unit_y_px <= 0:
+                raise RuntimeError("The printer returned an invalid painter coordinate transform.")
+            # Center against the physical sticker bounds. With FullPage=True,
+            # pageRect may be smaller than the label and clip the artwork.
+            paper_device = printer.paperRect(QPrinter.Unit.DevicePixel)
+            inverse, invertible = transform.inverted()
+            if not invertible:
+                raise RuntimeError("The printer returned a non-invertible coordinate transform.")
+            paper_logical = inverse.mapRect(QRectF(paper_device))
+            logical_w = target_width_px / logical_unit_x_px
+            logical_h = target_height_px / logical_unit_y_px
+            destination_rect = QRectF(
+                paper_logical.center().x()
+                - logical_w / 2.0
+                + (self.spn_x_offset.value() * dpi / 25.4) / logical_unit_x_px,
+                paper_logical.center().y() - logical_h / 2.0,
+                logical_w,
+                logical_h,
+            )
+            mapped_destination = transform.mapRect(destination_rect)
+            raster_image = sticker_pixmap.toImage().convertToFormat(QImage.Format.Format_RGB32)
+            ink_left, ink_top = raster_image.width(), raster_image.height()
+            ink_right = ink_bottom = -1
+            for y in range(raster_image.height()):
+                for x in range(raster_image.width()):
+                    color = raster_image.pixelColor(x, y)
+                    if min(color.red(), color.green(), color.blue()) < 245:
+                        ink_left = min(ink_left, x)
+                        ink_top = min(ink_top, y)
+                        ink_right = max(ink_right, x)
+                        ink_bottom = max(ink_bottom, y)
+            ink_bounds = (
+                [ink_left, ink_top, ink_right + 1, ink_bottom + 1]
+                if ink_right >= 0
+                else None
+            )
+            preview_pixmap = self.preview_widget.pixmap()
+            preview_pixmap_size = (
+                [preview_pixmap.width(), preview_pixmap.height()]
+                if preview_pixmap is not None and not preview_pixmap.isNull()
+                else None
+            )
+            diagnostic_path = write_label_print_diagnostic(
+                path="barcode_generator_dialog",
+                printer=printer.printerName(),
+                sticker_mm={"width": target_w, "height": target_h},
+                printer_dpi={
+                    "resolution": dpi,
+                    "logical_x": printer.logicalDpiX(),
+                    "logical_y": printer.logicalDpiY(),
+                    "physical_x": printer.physicalDpiX(),
+                    "physical_y": printer.physicalDpiY(),
+                },
+                preview={
+                    "label_mm": {
+                        "width": self.preview_widget.properties.get("label_width_mm"),
+                        "height": self.preview_widget.properties.get("label_height_mm"),
+                    },
+                    "widget_px": [self.preview_widget.width(), self.preview_widget.height()],
+                    "widget_aspect": self.preview_widget.width() / max(1, self.preview_widget.height()),
+                    "selected_aspect": target_w / max(target_h, 1e-9),
+                    "pixmap_px": preview_pixmap_size,
+                    "pixmap_dpr": (
+                        preview_pixmap.devicePixelRatio()
+                        if preview_pixmap_size is not None
+                        else None
+                    ),
+                },
+                page={
+                    "orientation": str(printer.pageLayout().orientation()),
+                    "paper_device_px": list(printer.paperRect(QPrinter.Unit.DevicePixel).getRect()),
+                    "paper_points": list(printer.paperRect(QPrinter.Unit.Point).getRect()),
+                    "paper_mm": list(printer.paperRect(QPrinter.Unit.Millimeter).getRect()),
+                    "page_device_px": list(printer.pageRect(QPrinter.Unit.DevicePixel).getRect()),
+                    "page_points": list(printer.pageRect(QPrinter.Unit.Point).getRect()),
+                },
+                raster_px=[sticker_pixmap.width(), sticker_pixmap.height()],
+                raster_ink_bounds_px=ink_bounds,
+                expected_native_px=[target_width_px, target_height_px],
+                render_metrics={
+                    "preview": getattr(self.preview_widget, "last_preview_render_metrics", None),
+                    "print": getattr(self.preview_widget, "last_print_render_metrics", None),
+                },
+                painter={
+                    "window": list(painter.window().getRect()),
+                    "viewport": list(painter.viewport().getRect()),
+                    "logical_to_device_transform": [
+                        transform.m11(), transform.m12(), transform.m21(),
+                        transform.m22(), transform.dx(), transform.dy(),
+                    ],
+                    "logical_units_per_native_pixel": [
+                        1.0 / logical_unit_x_px,
+                        1.0 / logical_unit_y_px,
+                    ],
+                },
+                destination_logical_rect=list(destination_rect.getRect()),
+                destination_device_rect=list(mapped_destination.getRect()),
+                horizontal_offset_mm=self.spn_x_offset.value(),
+                fallback_page_layout=legacy_page_fallback,
+                copies=copies,
+                pages_submitted=1,
+                artwork_rotated_180=self.chk_rotate_label.isChecked(),
+            )
+            # The mapped output dimensions must equal the native raster size.
+            # The tolerance is one output dot to account for QRect rounding.
+            if (
+                abs(mapped_destination.width() - target_width_px) > 1.1
+                or abs(mapped_destination.height() - target_height_px) > 1.1
+            ):
+                raise RuntimeError(
+                    "The printer coordinate mapping does not match the sticker raster; "
+                    f"details logged to {diagnostic_path or 'the application log'}."
+                )
+            painter.drawPixmap(
+                destination_rect,
+                sticker_pixmap,
+                QRectF(sticker_pixmap.rect()),
+            )
         except Exception as e:
             QMessageBox.critical(self, "Printing Exception", f"Printing failed with error:\n{e}")
             return

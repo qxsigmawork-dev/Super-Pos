@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Optional
@@ -10,6 +11,7 @@ from PySide6.QtCore import QMarginsF, QRect, QRectF, QSizeF, Qt, QPoint
 from PySide6.QtGui import QFont, QFontInfo, QFontMetrics, QImage, QPageLayout, QPageSize, QPainter, QPen, QPixmap, QTextDocument
 from PySide6.QtPrintSupport import QPrintDialog, QPrintPreviewDialog, QPrinter, QPrinterInfo
 from PySide6.QtWidgets import QMessageBox
+from utils.label_print_diagnostics import write_label_print_diagnostic
 
 try:
     import win32print  # type: ignore[reportMissingModuleSource]
@@ -294,6 +296,10 @@ class HardwareManager:
         product_fs = int(product_font_size) if product_font_size is not None else 10
         price_fs = int(price_font_size) if price_font_size is not None else 10
         bf_size = int(barcode_font_size) if barcode_font_size is not None else 8
+        origin_x = float(canvas_rect.x())
+        origin_y = float(canvas_rect.y())
+        canvas_width = float(canvas_rect.width())
+        canvas_height = float(canvas_rect.height())
 
         # Ensure painter hints mimic thermal printer (no antialiasing)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -306,18 +312,18 @@ class HardwareManager:
             brand_font.setWeight(QFont.Weight.Bold)
             painter.setFont(brand_font)
             brand_metrics = QFontMetrics(brand_font)
-            brand_text_elided = brand_metrics.elidedText(str(brand_text), Qt.TextElideMode.ElideRight, int(canvas_rect.width()) - 20)
-            painter.drawText(QRectF(10, 6, canvas_rect.width() - 20, brand_metrics.height()), Qt.AlignmentFlag.AlignCenter, brand_text_elided)
+            brand_text_elided = brand_metrics.elidedText(str(brand_text), Qt.TextElideMode.ElideRight, max(1, int(canvas_width - 20)))
+            painter.drawText(QRectF(origin_x + 10, origin_y + 6, canvas_width - 20, brand_metrics.height()), Qt.AlignmentFlag.AlignCenter, brand_text_elided)
 
         # Product Name (only once, above barcode)
         prod_font = QFont("Arial", max(1, product_fs))
         prod_font.setWeight(QFont.Weight.Normal)
         painter.setFont(prod_font)
         prod_metrics = QFontMetrics(prod_font)
-        name_text = prod_metrics.elidedText(str(product_name), Qt.TextElideMode.ElideRight, int(canvas_rect.width()) - 20)
+        name_text = prod_metrics.elidedText(str(product_name), Qt.TextElideMode.ElideRight, max(1, int(canvas_width - 20)))
         # Position below brand (if present)
-        y = 6 + (brand_metrics.height() + 4 if brand_text else 0)
-        painter.drawText(QRectF(10, y, canvas_rect.width() - 20, prod_metrics.height()), Qt.AlignmentFlag.AlignCenter, name_text)
+        y = origin_y + 6 + (brand_metrics.height() + 4 if brand_text else 0)
+        painter.drawText(QRectF(origin_x + 10, y, canvas_width - 20, prod_metrics.height()), Qt.AlignmentFlag.AlignCenter, name_text)
         y += prod_metrics.height() + 6
 
         # Reserve space at bottom for price + code (combined on single line)
@@ -327,10 +333,10 @@ class HardwareManager:
         reserved_bottom = price_metrics.height() + 12
 
         # Barcode area: give half of remaining available vertical space (but at least 25px)
-        remaining = int(canvas_rect.height()) - y - reserved_bottom - 6
+        remaining = int(origin_y + canvas_height) - y - reserved_bottom - 6
         barcode_h = max(25, int(max(0, remaining) * 0.5))
-        barcode_w = int(canvas_rect.width()) - 80
-        barcode_x = int((canvas_rect.width() - barcode_w) / 2)
+        barcode_w = max(1, int(canvas_width) - 80)
+        barcode_x = int(origin_x + (canvas_width - barcode_w) / 2)
         barcode_rect = QRect(barcode_x, y, barcode_w, barcode_h)
 
         if barcode_image is not None:
@@ -353,7 +359,7 @@ class HardwareManager:
                 price_text = f"Rs. {float(price):.2f}"
         except Exception:
             price_text = str(price)
-        painter.drawText(QRectF(10, y, canvas_rect.width() - 20, price_metrics.height()), Qt.AlignmentFlag.AlignCenter, price_text)
+        painter.drawText(QRectF(origin_x + 10, y, canvas_width - 20, price_metrics.height()), Qt.AlignmentFlag.AlignCenter, price_text)
 
     @staticmethod
     def _format_label_price(price: object) -> str:
@@ -478,52 +484,166 @@ class HardwareManager:
                 return False, ""
 
             printer_name = printer.printerName() if hasattr(printer, 'printerName') else printer_label
-            printer.setCopyCount(1)
+            copies = max(1, int(copies))
+            printer.setCopyCount(copies)
             label_width_mm = float(label_width_mm)
             label_height_mm = float(label_height_mm)
             if label_width_mm <= 0 or label_height_mm <= 0:
                 raise ValueError("Label width and height must be positive.")
-            printer.setPageSize(QPageSize(
-                QSizeF(label_width_mm, label_height_mm),
+            page_base_width, page_base_height = sorted((label_width_mm, label_height_mm))
+            label_page = QPageSize(
+                QSizeF(page_base_width, page_base_height),
                 QPageSize.Unit.Millimeter,
                 f"Label {label_width_mm:g} x {label_height_mm:g} mm",
-            ))
-            printer.setPageOrientation(
+            )
+            orientation = (
                 QPageLayout.Orientation.Landscape
                 if label_width_mm > label_height_mm
                 else QPageLayout.Orientation.Portrait
             )
-            printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+            page_layout = QPageLayout(
+                label_page,
+                orientation,
+                QMarginsF(0, 0, 0, 0),
+                QPageLayout.Unit.Millimeter,
+            )
+            if not printer.setPageLayout(page_layout):
+                # Windows label drivers often reject the combined layout call
+                # while still accepting their paper-size API for custom forms.
+                printer.setPageSize(label_page)
+                orientation_applied = printer.setPageOrientation(orientation)
+                printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+            else:
+                orientation_applied = True
             printer.setFullPage(True)
+            if (
+                not orientation_applied
+                or printer.pageLayout().orientation() != orientation
+            ):
+                raise RuntimeError(
+                    f"The printer did not accept {orientation.name.lower()} orientation for "
+                    f"the {label_width_mm:g} x {label_height_mm:g} mm sticker."
+                )
 
             copies = max(1, int(copies))
+            dpi = printer.resolution() if printer.resolution() > 0 else 203
+            target_w = max(1, int(round(label_width_mm * dpi / 25.4)))
+            target_h = max(1, int(round(label_height_mm * dpi / 25.4)))
+            full_rect = printer.paperRect(QPrinter.Unit.DevicePixel).toRect()
+            if full_rect.width() <= 0 or full_rect.height() <= 0:
+                raise RuntimeError("The Windows printer returned an invalid native page size.")
+            # Allow at most one printer dot for device-pixel rounding. A
+            # multi-dot tolerance can silently accept a longer feed page.
+            tolerance = 1
+            if (
+                abs(full_rect.width() - target_w) > tolerance
+                or abs(full_rect.height() - target_h) > tolerance
+            ):
+                # Reapply the exact physical width/feed-length form before
+                # any raster is sent to the Windows spooler.
+                printer.setPageSize(label_page)
+                orientation_applied = printer.setPageOrientation(orientation)
+                printer.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+                printer.setFullPage(True)
+                full_rect = printer.paperRect(QPrinter.Unit.DevicePixel).toRect()
+                if (
+                    not orientation_applied
+                    or printer.pageLayout().orientation() != orientation
+                    or abs(full_rect.width() - target_w) > tolerance
+                    or abs(full_rect.height() - target_h) > tolerance
+                ):
+                    raise RuntimeError(
+                        f"The printer reports {full_rect.width() * 25.4 / dpi:.1f} x "
+                        f"{full_rect.height() * 25.4 / dpi:.1f} mm, but the selected sticker is "
+                        f"{label_width_mm:g} x {label_height_mm:g} mm."
+                    )
+            # Keep the image at the requested native pixel size if the driver
+            # advertises a larger fallback form; stretching it would create a
+            # blank half-label or scale the barcode and text unpredictably.
             painter = QPainter()
             if not painter.begin(printer):
                 QMessageBox.critical(None, "Print Error", "Could not start painting on the selected printer. It might be offline or misconfigured.")
                 return False, ""
             try:
-                full_rect = printer.paperRect(QPrinter.Unit.DevicePixel).toRect()
-                if full_rect.width() <= 0 or full_rect.height() <= 0:
-                    QMessageBox.critical(None, "Print Error", "The Windows printer returned an invalid native page size.")
-                    return False, ""
-                dpi = printer.resolution() if printer.resolution() > 0 else 203
-                target_w = max(1, int(round(label_width_mm * dpi / 25.4)))
-                target_h = max(1, int(round(label_height_mm * dpi / 25.4)))
                 print_pixmap = preview_pixmap.scaled(
                     target_w,
                     target_h,
                     Qt.AspectRatioMode.IgnoreAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
-                for copy_index in range(copies):
-                    if copy_index > 0:
-                        if not printer.newPage():
-                            raise RuntimeError("The printer could not start the next label page.")
-                    if print_pixmap and not print_pixmap.isNull():
-                        painter.drawPixmap(0, 0, print_pixmap)
-                    else:
-                        QMessageBox.critical(None, "Print Error", "The sticker preview image is unavailable for printing.")
-                        return False, ""
+                transform = painter.combinedTransform()
+                logical_unit_x_px = math.hypot(transform.m11(), transform.m12())
+                logical_unit_y_px = math.hypot(transform.m21(), transform.m22())
+                if logical_unit_x_px <= 0 or logical_unit_y_px <= 0:
+                    raise RuntimeError("The printer returned an invalid painter coordinate transform.")
+                paper_device = printer.paperRect(QPrinter.Unit.DevicePixel)
+                inverse, invertible = transform.inverted()
+                if not invertible:
+                    raise RuntimeError("The printer returned a non-invertible coordinate transform.")
+                paper_logical = inverse.mapRect(QRectF(paper_device))
+                logical_w = target_w / logical_unit_x_px
+                logical_h = target_h / logical_unit_y_px
+                destination_rect = QRectF(
+                    paper_logical.center().x() - logical_w / 2.0,
+                    paper_logical.center().y() - logical_h / 2.0,
+                    logical_w,
+                    logical_h,
+                )
+                mapped_destination = transform.mapRect(destination_rect)
+                diagnostic_path = write_label_print_diagnostic(
+                    path="hardware_manager",
+                    printer=printer_name,
+                    sticker_mm={"width": label_width_mm, "height": label_height_mm},
+                    printer_dpi={
+                        "resolution": dpi,
+                        "logical_x": printer.logicalDpiX(),
+                        "logical_y": printer.logicalDpiY(),
+                        "physical_x": printer.physicalDpiX(),
+                        "physical_y": printer.physicalDpiY(),
+                    },
+                    page={
+                        "orientation": str(printer.pageLayout().orientation()),
+                        "paper_device_px": list(printer.paperRect(QPrinter.Unit.DevicePixel).getRect()),
+                        "paper_points": list(printer.paperRect(QPrinter.Unit.Point).getRect()),
+                        "paper_mm": list(printer.paperRect(QPrinter.Unit.Millimeter).getRect()),
+                        "page_device_px": list(printer.pageRect(QPrinter.Unit.DevicePixel).getRect()),
+                        "page_points": list(printer.pageRect(QPrinter.Unit.Point).getRect()),
+                    },
+                    source_image_px=[preview_pixmap.width(), preview_pixmap.height()],
+                    rendered_image_px=[print_pixmap.width(), print_pixmap.height()],
+                    expected_native_px=[target_w, target_h],
+                    painter={
+                        "window": list(painter.window().getRect()),
+                        "viewport": list(painter.viewport().getRect()),
+                        "logical_to_device_transform": [
+                            transform.m11(), transform.m12(), transform.m21(),
+                            transform.m22(), transform.dx(), transform.dy(),
+                        ],
+                        "logical_units_per_native_pixel": [
+                            1.0 / logical_unit_x_px,
+                            1.0 / logical_unit_y_px,
+                        ],
+                    },
+                    destination_logical_rect=list(destination_rect.getRect()),
+                    destination_device_rect=list(mapped_destination.getRect()),
+                    copies=copies,
+                )
+                if (
+                    abs(mapped_destination.width() - target_w) > 1.1
+                    or abs(mapped_destination.height() - target_h) > 1.1
+                ):
+                    raise RuntimeError(
+                        "The printer coordinate mapping does not match the sticker raster; "
+                        f"details logged to {diagnostic_path or 'the application log'}."
+                    )
+                if not print_pixmap or print_pixmap.isNull():
+                    QMessageBox.critical(None, "Print Error", "The sticker preview image is unavailable for printing.")
+                    return False, ""
+                painter.drawPixmap(
+                    destination_rect,
+                    print_pixmap,
+                    QRectF(print_pixmap.rect()),
+                )
             finally:
                 painter.end()
 

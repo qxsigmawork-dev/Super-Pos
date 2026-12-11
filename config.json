@@ -1,7 +1,7 @@
 {
-    "shop_name": "Shop name ",
-    "branch_name": "lalamusa",
-    "phone_numbers": "----",
+    "shop_name": "UOG Mart",
+    "branch_name": "Gujrat",
+    "phone_numbers": "03151467009",
     "address": "-----0",
     "receipt_header": "",
     "receipt_footer": "Powerd by Italo digital\n",
@@ -26,7 +26,7 @@
     "enable_voice_item_add": true,
     "default_billing_mode": "Retail",
     "send_bill_message_on_checkout": true,
-    "is_activated": true,
-    "hardware_id": "747F-F8B2-139D",
-    "license_key": "106A-C6EA-A14B-0645"
+    "auto_khata_reminder_enabled": false,
+    "default_khata_reminder_days": 7,
+    "khata_reminder_template": "Assalam-o-Alaikum {customer_name}, aap ka {balance} Rs khata balance baqi hai. Baraye meharbani jald adaigi kar dein. Shukriya - {shop_name}"
 }
