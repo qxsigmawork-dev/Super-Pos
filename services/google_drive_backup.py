@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
 import re
+import socket
 import sqlite3
+import sys
 import tempfile
 import threading
 from contextlib import closing
@@ -14,18 +17,60 @@ from typing import Any
 BACKUP_FOLDER_NAME = "SuperPOS_Backups"
 BACKUP_NAME_PATTERN = re.compile(r"^super_pos_\d{8}_\d{6}_\d{6}_UTC\.db$")
 DRIVE_SCOPE = ("https://www.googleapis.com/auth/drive.file",)
+OPENID_SCOPE = "openid"
+OAUTH_EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email"
+GOOGLE_DRIVE_SCOPES = (DRIVE_SCOPE[0], OPENID_SCOPE, OAUTH_EMAIL_SCOPE)
+GOOGLE_DRIVE_RECONNECT_REQUIRED = "google_drive_reconnect_required"
 PRESERVED_SETTINGS = (
     "google_drive_credentials_path",
     "google_drive_auto_backup_on_exit",
     "google_drive_last_backup_status",
+    "google_drive_account_email",
+    GOOGLE_DRIVE_RECONNECT_REQUIRED,
 )
 _BACKUP_LOCK = threading.Lock()
 
 
+class GoogleDriveError(RuntimeError):
+    pass
+
+
+class GoogleDriveAuthorizationError(GoogleDriveError):
+    pass
+
+
+class GoogleDriveNetworkError(GoogleDriveError):
+    pass
+
+
+def _nonempty_string(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _required_path(value: str | Path | None, label: str) -> Path:
+    if value is None or not _nonempty_string(str(value)):
+        raise ValueError(f"A {label} path is required.")
+    return Path(value)
+
+
+def _missing_refresh_fields(credentials: Any) -> list[str]:
+    required_fields = ("refresh_token", "token_uri", "client_id", "client_secret")
+    return [
+        field
+        for field in required_fields
+        if not _nonempty_string(getattr(credentials, field, None))
+    ]
+
+
 def backups_to_prune(backups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    valid_backups = [
+        item
+        for item in backups
+        if isinstance(item, dict) and _nonempty_string(item.get("id"))
+    ]
     newest_first = sorted(
-        backups,
-        key=lambda item: item.get("createdTime", ""),
+        valid_backups,
+        key=lambda item: _nonempty_string(item.get("createdTime")),
         reverse=True,
     )
     return newest_first[20:]
@@ -40,7 +85,192 @@ def get_google_drive_data_dir() -> Path:
 
 
 def get_google_drive_token_path() -> Path:
+    """Use one per-user token location regardless of cwd or app packaging."""
     return get_google_drive_data_dir() / "token.json"
+
+
+def get_google_drive_connection_state(
+    token_path: str | Path | None = None,
+) -> tuple[str, str]:
+    """Inspect saved credentials locally without making a network request."""
+    saved_token_path = Path(token_path) if token_path else get_google_drive_token_path()
+    if not saved_token_path.is_file():
+        return "disconnected", ""
+
+    try:
+        from google.oauth2.credentials import Credentials
+    except ImportError as error:
+        return "unavailable", f"Google OAuth dependencies could not be loaded: {error}"
+
+    try:
+        credentials = Credentials.from_authorized_user_file(
+            str(saved_token_path), GOOGLE_DRIVE_SCOPES
+        )
+        if credentials.refresh_token:
+            missing_fields = _missing_refresh_fields(credentials)
+            if missing_fields:
+                return (
+                    "reconnect",
+                    "The saved Google Drive token is missing refresh data "
+                    f"({', '.join(missing_fields)}). Reconnect your account.",
+                )
+        if credentials.valid:
+            return "connected", ""
+        if credentials.expired and credentials.refresh_token:
+            return "connected", "The saved token will refresh when Drive is next used."
+        if not _nonempty_string(credentials.token):
+            return "reconnect", "The saved Google Drive token has no access token."
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return "reconnect", f"The saved Google Drive token is invalid: {error}"
+
+    return (
+        "reconnect",
+        "The saved Google Drive token cannot be refreshed. Reconnect your account.",
+    )
+
+
+def _exception_chain(error: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    return chain
+
+
+def _is_network_error(error: BaseException) -> bool:
+    network_types: list[type[BaseException]] = [
+        ConnectionError,
+        TimeoutError,
+        socket.gaierror,
+    ]
+    try:
+        from google.auth.exceptions import TransportError
+
+        network_types.append(TransportError)
+    except ImportError:
+        pass
+    try:
+        from requests.exceptions import ConnectionError as RequestsConnectionError
+        from requests.exceptions import Timeout as RequestsTimeout
+
+        network_types.extend((RequestsConnectionError, RequestsTimeout))
+    except ImportError:
+        pass
+    try:
+        import httplib2
+
+        network_types.append(httplib2.error.ServerNotFoundError)
+    except (ImportError, AttributeError):
+        pass
+    return any(
+        isinstance(cause, tuple(network_types))
+        or type(cause).__name__ == "ServerNotFoundError"
+        for cause in _exception_chain(error)
+    )
+
+
+def _is_refresh_error(error: BaseException) -> bool:
+    try:
+        from google.auth.exceptions import RefreshError
+    except ImportError:
+        return False
+    return isinstance(error, RefreshError)
+
+
+def describe_google_drive_error(error: Exception) -> tuple[str, str]:
+    """Return a user-facing error category and message without guessing offline."""
+    chain = _exception_chain(error)
+    for cause in chain:
+        if isinstance(cause, GoogleDriveNetworkError) or _is_network_error(cause):
+            message = str(cause) or str(error)
+            if "internet connection" not in message.lower():
+                message = (
+                    "Could not reach Google Drive. Check your internet connection. "
+                    f"Details: {message}"
+                )
+            return "network", message
+        if isinstance(cause, GoogleDriveAuthorizationError):
+            return "authorization", str(cause)
+
+    for cause in chain:
+        if _is_refresh_error(cause):
+            return (
+                "authorization",
+                "Google Drive could not refresh the saved authorization. "
+                f"Reconnect your account. Details: {cause}",
+            )
+
+    try:
+        from googleapiclient.errors import HttpError
+    except ImportError:
+        return "general", str(error) or type(error).__name__
+
+    for cause in chain:
+        if not isinstance(cause, HttpError):
+            continue
+        response = getattr(cause, "resp", None)
+        status = getattr(response, "status", None)
+        body = getattr(cause, "content", b"")
+        try:
+            payload = json.loads(
+                body.decode("utf-8") if isinstance(body, bytes) else body
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+            payload = {}
+        api_error = payload.get("error", {}) if isinstance(payload, dict) else {}
+        if isinstance(api_error, dict):
+            detail = str(api_error.get("message") or "").strip()
+        else:
+            detail = str(api_error).strip()
+        detail = detail or str(getattr(cause, "reason", "")).strip() or str(cause)
+        if status == 401:
+            return (
+                "authorization",
+                "Google Drive rejected the saved authorization (HTTP 401). "
+                f"Reconnect your account. Details: {detail}",
+            )
+        if status == 403:
+            return (
+                "api",
+                "Google Drive denied access (HTTP 403). Check Drive API access and "
+                f"the granted permissions. Details: {detail}",
+            )
+        return "api", f"Google Drive API error (HTTP {status}): {detail}"
+
+    return "general", str(error) or type(error).__name__
+
+
+def get_credentials_path(configured_path: str | Path | None = None) -> Path | None:
+    """Find credentials beside source files, in PyInstaller resources, or by executable."""
+    candidates: list[Path] = []
+    if configured_path:
+        candidates.append(Path(configured_path).expanduser())
+    env_path = os.environ.get("SUPERPOS_GOOGLE_CREDENTIALS")
+    if env_path:
+        candidates.append(Path(env_path).expanduser())
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root:
+        candidates.append(Path(bundle_root) / "credentials.json")
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "credentials.json")
+    project_root = Path(__file__).resolve().parent.parent
+    candidates.extend(
+        (project_root / "credentials.json", Path.cwd() / "credentials.json")
+    )
+
+    visited: set[Path] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved not in visited and resolved.is_file():
+            return resolved
+        visited.add(resolved)
+    return None
 
 
 def _validate_database(path: Path) -> None:
@@ -63,10 +293,12 @@ def _validate_database(path: Path) -> None:
         raise ValueError("The database backup does not contain any application tables.")
 
 
-def create_database_snapshot(database_path: str | Path, destination_path: str | Path) -> Path:
+def create_database_snapshot(
+    database_path: str | Path | None, destination_path: str | Path | None
+) -> Path:
     """Create a consistent SQLite snapshot through the online backup API."""
-    source_path = Path(database_path)
-    destination = Path(destination_path)
+    source_path = _required_path(database_path, "database")
+    destination = _required_path(destination_path, "snapshot destination")
     if source_path.resolve() == destination.resolve():
         raise ValueError("A database snapshot cannot overwrite the live database.")
     if not source_path.is_file():
@@ -94,14 +326,14 @@ def create_database_snapshot(database_path: str | Path, destination_path: str | 
 
 
 def restore_database_snapshot(
-    database_path: str | Path,
-    backup_path: str | Path,
-    safety_backup_path: str | Path,
+    database_path: str | Path | None,
+    backup_path: str | Path | None,
+    safety_backup_path: str | Path | None,
 ) -> Path:
     """Validate a backup, preserve the current DB, then restore through SQLite's backup API."""
-    database = Path(database_path)
-    backup = Path(backup_path)
-    safety_backup = Path(safety_backup_path)
+    database = _required_path(database_path, "database")
+    backup = _required_path(backup_path, "restore backup")
+    safety_backup = _required_path(safety_backup_path, "safety backup")
     if database.resolve() == backup.resolve():
         raise ValueError("The selected backup is the live database.")
     _validate_database(backup)
@@ -152,8 +384,15 @@ def restore_database_snapshot(
     return safety_backup
 
 
-def _load_credentials(credentials_path: Path, token_path: Path, *, allow_oauth: bool) -> Any:
+def _load_credentials(
+    credentials_path: Path | None,
+    token_path: Path,
+    *,
+    allow_oauth: bool,
+    switch_account: bool = False,
+) -> Any:
     try:
+        from google.auth.exceptions import RefreshError
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
         from google_auth_oauthlib.flow import InstalledAppFlow
@@ -161,38 +400,101 @@ def _load_credentials(credentials_path: Path, token_path: Path, *, allow_oauth: 
         raise RuntimeError(f"Google Drive OAuth dependencies could not be loaded: {error}") from error
 
     credentials = None
-    if token_path.is_file():
+    if not switch_account and token_path.is_file():
         try:
             credentials = Credentials.from_authorized_user_file(
-                str(token_path), DRIVE_SCOPE
+                str(token_path), GOOGLE_DRIVE_SCOPES
             )
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, TypeError, KeyError) as error:
             if not allow_oauth:
-                raise RuntimeError(
+                raise GoogleDriveAuthorizationError(
                     "The saved Google Drive token is invalid. Reconnect Google Drive in Settings."
                 ) from error
+        if credentials and credentials.refresh_token:
+            missing_fields = _missing_refresh_fields(credentials)
+            if missing_fields:
+                if not allow_oauth:
+                    raise GoogleDriveAuthorizationError(
+                        "The saved Google Drive token is missing refresh data "
+                        f"({', '.join(missing_fields)}). Reconnect your account."
+                    )
+                credentials = None
         if credentials and credentials.expired and credentials.refresh_token:
             try:
                 credentials.refresh(Request())
             except Exception as error:
-                if not allow_oauth:
-                    raise RuntimeError(
-                        f"Google Drive token refresh failed. Reconnect in Settings: {error}"
+                if _is_network_error(error):
+                    raise GoogleDriveNetworkError(
+                        "Could not reach Google's token service. Check your internet "
+                        f"connection. Details: {error}"
                     ) from error
-                credentials = None
+                if isinstance(error, RefreshError):
+                    if "invalid_grant" in str(error).lower():
+                        try:
+                            token_path.unlink()
+                        except FileNotFoundError:
+                            pass
+                        except OSError as cleanup_error:
+                            raise GoogleDriveAuthorizationError(
+                                "Google rejected the saved authorization, but its "
+                                f"token could not be removed: {cleanup_error}"
+                            ) from error
+                    if not allow_oauth:
+                        raise GoogleDriveAuthorizationError(
+                            "Google Drive authorization has expired or was revoked. "
+                            f"Reconnect your account. Details: {error}"
+                        ) from error
+                    credentials = None
+                else:
+                    raise GoogleDriveError(
+                        f"Google Drive token refresh failed: {error}"
+                    ) from error
 
     if not credentials or not credentials.valid:
         if not allow_oauth:
-            raise RuntimeError("Google Drive is not connected. Connect your account in Settings.")
-        if not credentials_path.is_file():
+            raise GoogleDriveAuthorizationError(
+                "Google Drive is not connected or needs reconnection. "
+                "Connect your account in Settings."
+            )
+        if credentials_path is None or not credentials_path.is_file():
             raise FileNotFoundError(
                 f"OAuth credentials file not found: {credentials_path}. Select credentials.json."
             )
-        flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), DRIVE_SCOPE)
-        credentials = flow.run_local_server(
-            port=0,
-            open_browser=True,
-            timeout_seconds=90,
+        flow = InstalledAppFlow.from_client_secrets_file(
+            str(credentials_path), GOOGLE_DRIVE_SCOPES
+        )
+        try:
+            credentials = flow.run_local_server(
+                port=0,
+                open_browser=True,
+                timeout_seconds=90,
+                access_type="offline",
+                prompt="select_account consent",
+            )
+        except AttributeError as error:
+            error_text = str(error).lower()
+            if "nonetype" in error_text and "replace" in error_text:
+                raise GoogleDriveAuthorizationError(
+                    "Google OAuth did not receive a browser sign-in callback before "
+                    "the authorization window closed. Reconnect and complete sign-in."
+                ) from error
+            raise
+
+    if credentials is None:
+        raise GoogleDriveAuthorizationError(
+            "Google OAuth did not return an authorized account. Reconnect and try again."
+        )
+    if credentials.refresh_token:
+        missing_fields = _missing_refresh_fields(credentials)
+        if missing_fields:
+            raise GoogleDriveAuthorizationError(
+                "Google OAuth returned incomplete refresh data "
+                f"({', '.join(missing_fields)}). Reconnect your account."
+            )
+    token_json = credentials.to_json()
+    if not isinstance(token_json, str) or not token_json.strip():
+        raise GoogleDriveAuthorizationError(
+            "Google OAuth returned an invalid token. Reconnect your account."
         )
 
     token_path.parent.mkdir(parents=True, exist_ok=True)
@@ -207,7 +509,7 @@ def _load_credentials(credentials_path: Path, token_path: Path, *, allow_oauth: 
             delete=False,
         ) as token_file:
             temporary_token = Path(token_file.name)
-            token_file.write(credentials.to_json())
+            token_file.write(token_json)
         os.replace(temporary_token, token_path)
     finally:
         if temporary_token and temporary_token.exists():
@@ -220,6 +522,10 @@ def _load_credentials(credentials_path: Path, token_path: Path, *, allow_oauth: 
 
 
 def _build_drive_service(credentials: Any) -> Any:
+    if credentials is None:
+        raise GoogleDriveAuthorizationError(
+            "Google Drive has no authorized credentials. Reconnect your account."
+        )
     try:
         import httplib2
         from google_auth_httplib2 import AuthorizedHttp
@@ -231,30 +537,90 @@ def _build_drive_service(credentials: Any) -> Any:
     return build("drive", "v3", http=authorized_http, cache_discovery=False)
 
 
+def _build_oauth_service(credentials: Any) -> Any:
+    if credentials is None:
+        raise GoogleDriveAuthorizationError(
+            "Google Drive has no authorized credentials. Reconnect your account."
+        )
+    try:
+        import httplib2
+        from google_auth_httplib2 import AuthorizedHttp
+        from googleapiclient.discovery import build
+    except ImportError as error:
+        raise RuntimeError(
+            f"Google account profile dependencies could not be loaded: {error}"
+        ) from error
+    authorized_http = AuthorizedHttp(credentials, http=httplib2.Http(timeout=30))
+    return build("oauth2", "v2", http=authorized_http, cache_discovery=False)
+
+
 class GoogleDriveBackupService:
     def __init__(
         self,
-        credentials_path: str | Path,
+        credentials_path: str | Path | None = None,
         *,
         database_path: str | Path,
         token_path: str | Path | None = None,
     ):
-        self.credentials_path = Path(credentials_path)
-        self.database_path = Path(database_path)
+        self.credentials_path = get_credentials_path(credentials_path)
+        self.database_path = _required_path(database_path, "database")
         self.token_path = Path(token_path) if token_path else get_google_drive_token_path()
 
-    def _service(self, *, allow_oauth: bool = False) -> Any:
+    def _credentials(
+        self, *, allow_oauth: bool = False, switch_account: bool = False
+    ) -> Any:
         credentials = _load_credentials(
             self.credentials_path,
             self.token_path,
             allow_oauth=allow_oauth,
+            switch_account=switch_account,
         )
-        return _build_drive_service(credentials)
+        return credentials
 
-    def connect(self) -> str:
-        service = self._service(allow_oauth=True)
-        service.files().list(pageSize=1, fields="files(id)").execute()
-        return "Google Drive connected."
+    def _service(self, *, allow_oauth: bool = False, switch_account: bool = False) -> Any:
+        return _build_drive_service(
+            self._credentials(
+                allow_oauth=allow_oauth,
+                switch_account=switch_account,
+            )
+        )
+
+    def account_email(self) -> str:
+        credentials = self._credentials()
+        profile = _build_oauth_service(credentials).userinfo().get().execute()
+        email = _nonempty_string(profile.get("email")) if isinstance(profile, dict) else ""
+        if not email:
+            raise RuntimeError("Google did not return an account email.")
+        return email
+
+    def connect(self, *, switch_account: bool = False) -> str:
+        credentials = self._credentials(
+            allow_oauth=True, switch_account=switch_account
+        )
+        drive = _build_drive_service(credentials)
+        drive.files().list(pageSize=1, fields="files(id)").execute()
+        try:
+            profile = _build_oauth_service(credentials).userinfo().get().execute()
+        except Exception as error:
+            response = getattr(error, "resp", None)
+            if switch_account or getattr(response, "status", None) != 403:
+                raise
+            credentials = self._credentials(
+                allow_oauth=True, switch_account=True
+            )
+            _build_drive_service(credentials).files().list(
+                pageSize=1, fields="files(id)"
+            ).execute()
+            profile = _build_oauth_service(credentials).userinfo().get().execute()
+        email = _nonempty_string(profile.get("email")) if isinstance(profile, dict) else ""
+        if not email:
+            raise RuntimeError("Google did not return an account email.")
+        return email
+
+    def disconnect(self) -> str:
+        if self.token_path.exists():
+            self.token_path.unlink()
+        return "Google Drive disconnected. Existing cloud backups were not deleted."
 
     def _get_backup_folder_id(self, service: Any) -> str:
         response = (
@@ -270,9 +636,14 @@ class GoogleDriveBackupService:
             )
             .execute()
         )
-        folders = response.get("files", [])
-        if folders:
-            return folders[0]["id"]
+        folders = response.get("files", []) if isinstance(response, dict) else []
+        if not isinstance(folders, list):
+            folders = []
+        for folder in folders:
+            if isinstance(folder, dict):
+                folder_id = _nonempty_string(folder.get("id"))
+                if folder_id:
+                    return folder_id
 
         folder = (
             service.files()
@@ -285,9 +656,20 @@ class GoogleDriveBackupService:
             )
             .execute()
         )
-        return folder["id"]
+        folder_id = _nonempty_string(folder.get("id")) if isinstance(folder, dict) else ""
+        if not folder_id:
+            raise GoogleDriveError(
+                "Google Drive did not return a valid ID for the backup folder."
+            )
+        return folder_id
 
-    def _list_backups(self, service: Any, folder_id: str) -> list[dict[str, Any]]:
+    def _list_backups(
+        self, service: Any, folder_id: str | None
+    ) -> list[dict[str, Any]]:
+        folder_id = _nonempty_string(folder_id)
+        if not folder_id:
+            raise ValueError("Google Drive returned an empty backup folder ID.")
+
         backups: list[dict[str, Any]] = []
         page_token = None
         while True:
@@ -303,12 +685,32 @@ class GoogleDriveBackupService:
                 )
                 .execute()
             )
-            backups.extend(
-                item
-                for item in response.get("files", [])
-                if BACKUP_NAME_PATTERN.fullmatch(item.get("name", ""))
-            )
-            page_token = response.get("nextPageToken")
+            if not isinstance(response, dict):
+                raise GoogleDriveError(
+                    "Google Drive returned invalid backup listing data."
+                )
+            items = response.get("files", [])
+            if items is None:
+                items = []
+            if not isinstance(items, list):
+                raise GoogleDriveError(
+                    "Google Drive returned invalid backup file metadata."
+                )
+            for item in items:
+                if not isinstance(item, dict):
+                    raise GoogleDriveError(
+                        "Google Drive returned invalid backup file metadata."
+                    )
+                name = _nonempty_string(item.get("name"))
+                file_id = _nonempty_string(item.get("id"))
+                if not file_id or not BACKUP_NAME_PATTERN.fullmatch(name):
+                    continue
+                backup = dict(item)
+                backup["name"] = name
+                backup["id"] = file_id
+                backup["createdTime"] = _nonempty_string(item.get("createdTime"))
+                backups.append(backup)
+            page_token = _nonempty_string(response.get("nextPageToken")) or None
             if not page_token:
                 break
         return backups
@@ -334,22 +736,33 @@ class GoogleDriveBackupService:
             create_database_snapshot(self.database_path, snapshot_path)
 
             try:
-                from googleapiclient.http import MediaFileUpload
+                from googleapiclient.http import MediaIoBaseUpload
             except ImportError as error:
                 raise RuntimeError(
                     f"Google Drive upload dependencies could not be loaded: {error}"
                 ) from error
 
-            media = MediaFileUpload(
-                str(snapshot_path),
-                mimetype="application/x-sqlite3",
-                resumable=True,
-            )
-            service.files().create(
-                body={"name": filename, "parents": [folder_id]},
-                media_body=media,
-                fields="id",
-            ).execute()
+            with snapshot_path.open("rb") as snapshot_file:
+                media = MediaIoBaseUpload(
+                    snapshot_file,
+                    mimetype="application/x-sqlite3",
+                    resumable=True,
+                )
+                uploaded = (
+                    service.files()
+                    .create(
+                        body={"name": filename, "parents": [folder_id]},
+                        media_body=media,
+                        fields="id",
+                    )
+                    .execute()
+                )
+            if not isinstance(uploaded, dict) or not _nonempty_string(
+                uploaded.get("id")
+            ):
+                raise GoogleDriveError(
+                    "Google Drive did not confirm the uploaded backup with a file ID."
+                )
 
             backups = self._list_backups(service, folder_id)
             retention_warning = ""
@@ -365,7 +778,8 @@ class GoogleDriveBackupService:
                 snapshot_path.unlink()
             _BACKUP_LOCK.release()
 
-    def restore_backup(self, file_id: str) -> str:
+    def restore_backup(self, file_id: str | None) -> str:
+        file_id = _nonempty_string(file_id)
         if not file_id:
             raise ValueError("No Google Drive backup was selected.")
         if not _BACKUP_LOCK.acquire(blocking=False):
@@ -432,14 +846,11 @@ def backup_on_app_exit(database_path: str | Path) -> None:
         return
 
     enabled = bool(row and str(row[0]).strip().lower() in {"1", "true", "yes", "on"})
-    credentials_path = str(credentials_row[0]) if credentials_row and credentials_row[0] else ""
     if not enabled:
         return
-    if not credentials_path:
-        message = "Auto-backup is enabled, but credentials.json is not configured."
-        print(f"Google Drive exit backup: {message}")
-        _save_exit_backup_status(database_path, message)
-        return
+    credentials_path = (
+        str(credentials_row[0]) if credentials_row and credentials_row[0] else None
+    )
 
     errors: list[str] = []
     results: list[str] = []

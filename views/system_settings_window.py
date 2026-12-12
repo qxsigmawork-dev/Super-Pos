@@ -17,6 +17,11 @@ from utils.db_path_resolver import get_resource_path, get_db_connection
 from db_helper import DB_PATH
 from utils.theme_manager import apply_theme, save_theme_preference
 from services.ai_base_service import attach_db_settings, get_gemini_model_candidates
+from services.google_drive_backup import (
+    GOOGLE_DRIVE_RECONNECT_REQUIRED,
+    describe_google_drive_error,
+    get_google_drive_connection_state,
+)
 from utils.khata_reminders import DEFAULT_KHATA_REMINDER_TEMPLATE, setting_is_enabled
 
 try:
@@ -79,7 +84,8 @@ class GoogleDriveBackupWorker(QThread):
                 raise ValueError(f"Unknown Google Drive operation: {self.operation}")
             self.result.emit(self.operation, True, message, payload)
         except Exception as error:
-            self.result.emit(self.operation, False, str(error), None)
+            category, message = describe_google_drive_error(error)
+            self.result.emit(self.operation, False, message, category)
 
 
 class GeminiTestWorker(QThread):
@@ -228,7 +234,7 @@ class SystemSettingsWindow(QWidget):
 
     def _on_theme_changed(self, theme_name: str) -> None:
         """Apply and persist the selected application theme immediately."""
-        normalized = theme_name.strip().lower().replace(" theme", "")
+        normalized = str(theme_name or "").strip().lower().replace(" theme", "")
         if normalized not in {"light", "dark"}:
             normalized = "dark"
 
@@ -443,7 +449,8 @@ class SystemSettingsWindow(QWidget):
 
     def _get_google_drive_setting(self, key: str, default: str = "") -> str:
         if self.db is not None and hasattr(self.db, "get_setting"):
-            return self.db.get_setting(key, default)
+            value = self.db.get_setting(key, default)
+            return default if value is None else str(value)
         connection = get_db_connection()
         try:
             row = connection.execute(
@@ -490,27 +497,44 @@ class SystemSettingsWindow(QWidget):
         last_backup_status = self._get_google_drive_setting(
             "google_drive_last_backup_status"
         )
+        account_email = self._get_google_drive_setting("google_drive_account_email")
+        state, detail = get_google_drive_connection_state(
+            get_google_drive_token_path()
+        )
+        if self._get_google_drive_setting(
+            GOOGLE_DRIVE_RECONNECT_REQUIRED
+        ).strip().lower() in {"1", "true", "yes", "on"}:
+            state = "reconnect"
+            detail = (
+                "Google Drive rejected the saved authorization. Reconnect your account."
+            )
+        if state == "connected":
+            connection_message = (
+                f"Connected to Google Drive as {account_email}."
+                if account_email
+                else "Google Drive token is valid. Connect to verify the account."
+            )
+            status_color = "#15803D"
+        elif state == "reconnect":
+            connection_message = f"Google Drive needs reconnection: {detail}"
+            status_color = "#B91C1C"
+        elif state == "unavailable":
+            connection_message = f"Google Drive connection could not be checked: {detail}"
+            status_color = "#B45309"
+        else:
+            connection_message = "Google Drive is not connected."
+            status_color = "#475569"
         if last_backup_status:
-            self.google_drive_status_label.setText(
-                f"Last backup: {last_backup_status}"
-            )
-            status_color = (
-                "#B91C1C"
-                if "failed" in last_backup_status.lower()
-                or "not configured" in last_backup_status.lower()
-                or "timed out" in last_backup_status.lower()
-                else "#15803D"
-            )
-            self.google_drive_status_label.setStyleSheet(
-                f"color: {status_color}; font-weight: 700;"
-            )
-        elif get_google_drive_token_path().is_file():
-            self.google_drive_status_label.setText(
-                "Google Drive token saved. Use Backup Now or Restore Backup to verify access."
-            )
-            self.google_drive_status_label.setStyleSheet(
-                "color: #15803D; font-weight: 700;"
-            )
+            connection_message += f" Last backup: {last_backup_status}"
+            if any(
+                marker in last_backup_status.lower()
+                for marker in ("failed", "not configured", "timed out")
+            ):
+                status_color = "#B91C1C"
+        self.google_drive_status_label.setText(connection_message)
+        self.google_drive_status_label.setStyleSheet(
+            f"color: {status_color}; font-weight: 700;"
+        )
 
     def _save_google_drive_auto_backup_setting(self, enabled: bool) -> None:
         try:
@@ -560,7 +584,8 @@ class SystemSettingsWindow(QWidget):
             credentials_path = self._get_google_drive_setting(
                 "google_drive_credentials_path"
             )
-        if not credentials_path:
+        needs_oauth_client = operation == "connect"
+        if needs_oauth_client and not credentials_path:
             QMessageBox.warning(
                 self,
                 "Google Drive Not Connected",
@@ -613,6 +638,17 @@ class SystemSettingsWindow(QWidget):
         message: str,
         payload: object,
     ) -> None:
+        message = message if isinstance(message, str) else ""
+        if success and operation == "connect" and not message.strip():
+            success = False
+            message = "Google Drive did not return a connected account email."
+            payload = "api"
+        if not message.strip():
+            message = (
+                "Google Drive operation completed without a status message."
+                if success
+                else "No additional error details were returned."
+            )
         for button in (
             self.google_drive_connect_button,
             self.google_drive_backup_button,
@@ -621,11 +657,19 @@ class SystemSettingsWindow(QWidget):
             button.setEnabled(True)
 
         if not success:
-            status = f"Google Drive error (check your internet connection and account): {message}"
+            status = f"Google Drive operation failed: {message}"
             self.google_drive_status_label.setText(status)
             self.google_drive_status_label.setStyleSheet(
                 "color: #B91C1C; font-weight: 700;"
             )
+            if payload == "authorization":
+                try:
+                    self._set_google_drive_setting(
+                        GOOGLE_DRIVE_RECONNECT_REQUIRED, "true"
+                    )
+                except Exception as error:
+                    status += f"\nReconnection status could not be saved: {error}"
+                    self.google_drive_status_label.setText(status)
             if operation == "backup":
                 try:
                     self._set_google_drive_setting(
@@ -633,20 +677,27 @@ class SystemSettingsWindow(QWidget):
                     )
                 except Exception as error:
                     self.google_drive_status_label.setText(
-                        f"{status}\nCould not save status: {error}"
+                        f"{self.google_drive_status_label.text()}\n"
+                        f"Could not save status: {error}"
                     )
             QMessageBox.warning(self, "Google Drive", status)
             return
 
         if operation == "list":
-            backups = payload if isinstance(payload, list) else []
+            backups = (
+                [item for item in payload if isinstance(item, dict)]
+                if isinstance(payload, list)
+                else []
+            )
             if not backups:
                 self.google_drive_status_label.setText("No Google Drive backups were found.")
                 self.google_drive_status_label.setStyleSheet(
                     "color: #475569; font-weight: 600;"
                 )
                 return
-            labels = [str(item.get("name", "Unnamed backup")) for item in backups]
+            labels = [
+                str(item.get("name") or "Unnamed backup") for item in backups
+            ]
             selected, accepted = QInputDialog.getItem(
                 self, "Restore Google Drive Backup", "Choose a backup:", labels, 0, False
             )
@@ -656,6 +707,17 @@ class SystemSettingsWindow(QWidget):
                 )
                 return
             selected_backup = backups[labels.index(selected)]
+            file_id = selected_backup.get("id")
+            if not isinstance(file_id, str) or not file_id.strip():
+                self.google_drive_status_label.setText(
+                    "The selected Google Drive backup has no valid file ID."
+                )
+                QMessageBox.warning(
+                    self,
+                    "Google Drive",
+                    self.google_drive_status_label.text(),
+                )
+                return
             confirmation = QMessageBox.question(
                 self,
                 "Confirm Database Restore",
@@ -667,13 +729,40 @@ class SystemSettingsWindow(QWidget):
             )
             if confirmation == QMessageBox.StandardButton.Yes:
                 self._start_google_drive_operation(
-                    "restore", file_id=str(selected_backup["id"])
+                    "restore", file_id=file_id.strip()
                 )
             else:
                 self.google_drive_status_label.setText(
                     "Restore cancelled. No database changes were made."
                 )
             return
+
+        if operation == "connect":
+            try:
+                self._set_google_drive_setting("google_drive_account_email", message)
+                self._set_google_drive_setting(
+                    GOOGLE_DRIVE_RECONNECT_REQUIRED, "false"
+                )
+            except Exception as error:
+                self.google_drive_status_label.setText(
+                    f"Connected as {message}, but account status could not be saved: {error}"
+                )
+                self.google_drive_status_label.setStyleSheet(
+                    "color: #B91C1C; font-weight: 700;"
+                )
+                return
+            message = f"Connected to Google Drive as {message}."
+        elif operation in {"list", "backup", "restore"}:
+            try:
+                self._set_google_drive_setting(
+                    GOOGLE_DRIVE_RECONNECT_REQUIRED, "false"
+                )
+            except Exception as error:
+                QMessageBox.warning(
+                    self,
+                    "Google Drive",
+                    f"Drive access succeeded, but reconnect status could not be cleared: {error}",
+                )
 
         self.google_drive_status_label.setText(message)
         self.google_drive_status_label.setStyleSheet(
