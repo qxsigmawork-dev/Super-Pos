@@ -15,12 +15,18 @@ except ImportError:  # pragma: no cover - runtime fallback for environments with
 from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
 from database.db_manager import DatabaseManager
+from utils.quantity_units import (
+    UNIT_LABELS,
+    ensure_garment_unit_schema,
+    format_quantity,
+    normalize_unit,
+)
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
     QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QSpinBox, QTabWidget, QTableWidget,
+    QMessageBox, QPushButton, QTabWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from utils.auto_select_inputs import install_numeric_input_auto_select
@@ -111,6 +117,7 @@ class InventoryWindow(QWidget):
                           COALESCE(category, 'General') AS category, COALESCE(location, '') AS location,
                           COALESCE(buy_price, 0) AS buy_price, COALESCE(retail_price, 0) AS retail_price,
                           COALESCE(wholesale_price, 0) AS wholesale_price, COALESCE(stock, 0) AS stock,
+                          COALESCE(unit, 'pcs') AS unit,
                           COALESCE(minimum_alert_level, 0) AS minimum_alert_level FROM products
                    ORDER BY name COLLATE NOCASE"""
             ).fetchall()
@@ -171,6 +178,7 @@ class InventoryWindow(QWidget):
         for column, definition in required_columns.items():
             if column not in columns:
                 self.connection.execute(f"ALTER TABLE products ADD COLUMN {column} {definition}")
+        ensure_garment_unit_schema(self.connection)
         self.connection.commit()
 
     def _build_ui(self) -> None:
@@ -257,6 +265,12 @@ class InventoryWindow(QWidget):
         wholesale_price_input = self._number_input(0)
         stock_input = self._number_input(-9999999)
         minimum_alert_input = self._number_input(0)
+        stock_input.setDecimals(3)
+        minimum_alert_input.setDecimals(3)
+        unit_input = QComboBox()
+        unit_input.addItem(UNIT_LABELS["pcs"], "pcs")
+        unit_input.addItem(UNIT_LABELS["meter"], "meter")
+        unit_input.addItem(UNIT_LABELS["gaz"], "gaz")
 
         self.product_form_fields = {
             "barcode": barcode_input,
@@ -269,6 +283,7 @@ class InventoryWindow(QWidget):
             "wholesale": wholesale_price_input,
             "stock": stock_input,
             "minimum": minimum_alert_input,
+            "unit": unit_input,
         }
 
         core_fields = (
@@ -281,6 +296,7 @@ class InventoryWindow(QWidget):
             ("DISCOUNT %", discount_input),
             ("WHOLESALE PRICE", wholesale_price_input),
             ("CURRENT STOCK", stock_input),
+            ("STOCK UNIT", unit_input),
             ("MINIMUM STOCK ALERT", minimum_alert_input),
         )
         for index, (label, widget) in enumerate(core_fields):
@@ -337,6 +353,9 @@ class InventoryWindow(QWidget):
             retail_price_input.setValue(float(product["retail_price"] or 0))
             wholesale_price_input.setValue(float(product["wholesale_price"] or 0))
             stock_input.setValue(float(product["stock"] or 0))
+            unit_input.setCurrentIndex(
+                max(0, unit_input.findData(normalize_unit(product["unit"])))
+            )
             minimum = product["min_stock_alert"] if "min_stock_alert" in product.keys() else product["minimum_alert_level"]
             minimum_alert_input.setValue(float(minimum or 0))
             brand_input.setText(product["brand"] or "")
@@ -407,10 +426,10 @@ class InventoryWindow(QWidget):
         return tab
 
     def _product_table(self) -> QTableWidget:
-        table = QTableWidget(0, 8); table.setHorizontalHeaderLabels(("Product ID / Barcode", "Item Name", "Category", "Location", "Retail Price", "Wholesale Price", "Current Stock", "Minimum Alert"))
+        table = QTableWidget(0, 9); table.setHorizontalHeaderLabels(("Product ID / Barcode", "Item Name", "Category", "Location", "Retail Price", "Wholesale Price", "Current Stock", "Unit", "Minimum Alert"))
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); table.setShowGrid(True); table.verticalHeader().setVisible(False)
         header = table.horizontalHeader(); header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for col in (0, 2, 3, 4, 5, 6, 7): header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        for col in (0, 2, 3, 4, 5, 6, 7, 8): header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         return table
 
     @staticmethod
@@ -507,6 +526,7 @@ class InventoryWindow(QWidget):
         query = """
             SELECT id, name, COALESCE(stock, 0) AS current_stock,
                    COALESCE(min_stock_alert, minimum_alert_level, 5) AS min_alert,
+                   COALESCE(unit, 'pcs') AS unit,
                    COALESCE(brand, '') AS brand,
                    COALESCE(supplier_name, '') AS supplier_name,
                    COALESCE(supplier_phone, '') AS supplier_phone
@@ -524,9 +544,18 @@ class InventoryWindow(QWidget):
         for product in rows:
             row = self.supplier_order_table.rowCount(); self.supplier_order_table.insertRow(row)
             self.supplier_order_table.setItem(row, 0, QTableWidgetItem(str(product["name"])))
-            self.supplier_order_table.setItem(row, 1, QTableWidgetItem(f"{float(product['current_stock'] or 0):g}"))
-            self.supplier_order_table.setItem(row, 2, QTableWidgetItem(f"{float(product['min_alert'] or 0):g}"))
-            quantity_box = QSpinBox(); quantity_box.setRange(1, 9999); quantity_box.setValue(max(1, int(float(product["min_alert"] or 0) * 2)))
+            unit = normalize_unit(product["unit"])
+            self.supplier_order_table.setItem(
+                row, 1, QTableWidgetItem(format_quantity(product["current_stock"], unit))
+            )
+            self.supplier_order_table.setItem(
+                row, 2, QTableWidgetItem(format_quantity(product["min_alert"], unit))
+            )
+            quantity_box = QDoubleSpinBox()
+            quantity_box.setDecimals(0 if unit == "pcs" else 3)
+            quantity_box.setRange(1 if unit == "pcs" else 0.001, 9999)
+            quantity_box.setValue(max(1, float(product["min_alert"] or 0) * 2))
+            quantity_box.setProperty("unit", unit)
             self.supplier_order_table.setCellWidget(row, 3, quantity_box)
 
     def send_supplier_order_whatsapp(self) -> None:
@@ -544,9 +573,10 @@ class InventoryWindow(QWidget):
             if not product_name:
                 continue
             qty_widget = self.supplier_order_table.cellWidget(row, 3)
-            quantity = qty_widget.value() if isinstance(qty_widget, QSpinBox) else 0
+            quantity = qty_widget.value() if isinstance(qty_widget, QDoubleSpinBox) else 0
             if quantity > 0:
-                lines.append(f"- {product_name}: {quantity} units")
+                unit = qty_widget.property("unit") if isinstance(qty_widget, QDoubleSpinBox) else "pcs"
+                lines.append(f"- {product_name}: {format_quantity(quantity, unit)}")
                 item_count += 1
         if item_count == 0:
             QMessageBox.warning(self, "No Order Items", "There are no low-stock items available for this brand.")
@@ -609,6 +639,7 @@ class InventoryWindow(QWidget):
                     f"Rs {float(product['retail_price'] or 0):,.2f}",
                     f"Rs {float(product['wholesale_price'] or 0):,.2f}",
                     f"{stock:g}",
+                    normalize_unit(product["unit"]),
                     f"{minimum:g}",
                 )
                 for column, value in enumerate(values):
@@ -650,6 +681,7 @@ class InventoryWindow(QWidget):
             "wholesale": fields["wholesale"].value(),
             "stock": fields["stock"].value(),
             "minimum": fields["minimum"].value(),
+            "unit": normalize_unit(fields["unit"].currentData()),
         }
 
     def _duplicate_barcode(self, barcode: str, excluded_id: int | None = None) -> bool:
@@ -659,6 +691,17 @@ class InventoryWindow(QWidget):
         query, args = "SELECT id FROM products WHERE barcode=?", [barcode]
         if excluded_id is not None: query += " AND id != ?"; args.append(excluded_id)
         return self.connection.execute(query, args).fetchone() is not None
+
+    def _product_has_sales(self, product_id: int) -> bool:
+        table_exists = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sale_items'"
+        ).fetchone()
+        if table_exists is None:
+            return False
+        return self.connection.execute(
+            "SELECT 1 FROM sale_items WHERE product_id = ? LIMIT 1",
+            (product_id,),
+        ).fetchone() is not None
 
     def _validate_values(self, values: dict, excluded_id: int | None = None) -> bool:
         if not values["name"]: QMessageBox.warning(self, "Item Name Required", "Please enter an item name."); return False
@@ -685,6 +728,7 @@ class InventoryWindow(QWidget):
                     "Purchase Price": 95.00,
                     "Sale Price": 150.00,
                     "Stock": 25,
+                    "Unit": "pcs",
                 }
             ]
         )
@@ -707,7 +751,7 @@ class InventoryWindow(QWidget):
         QMessageBox.information(
             self,
             "Template Ready",
-            f"Sample template saved successfully to:\n{file_path}\n\nUse these exact column names: Barcode, Product Name, Category, Purchase Price, Sale Price, Stock",
+            f"Sample template saved successfully to:\n{file_path}\n\nUse these exact column names: Barcode, Product Name, Category, Purchase Price, Sale Price, Stock, Unit",
         )
 
     def import_excel_products(self) -> None:
@@ -748,6 +792,7 @@ class InventoryWindow(QWidget):
                 "buy_price": ("purchase price", "cost", "buy price"),
                 "barcode": ("barcode", "code", "item code"),
                 "category": ("category", "type", "department"),
+                "unit": ("unit", "stock unit", "measure", "uom"),
             }
             column_map = {
                 field: next((header_lookup[alias] for alias in field_aliases if alias in header_lookup), None)
@@ -793,17 +838,23 @@ class InventoryWindow(QWidget):
                         buy_price = number_value(row, "buy_price")
                         retail_price = number_value(row, "retail_price")
                         stock = number_value(row, "stock")
+                        unit = normalize_unit(text_value(row, "unit", "pcs"))
 
                         existing = self.connection.execute(
-                            "SELECT id FROM products WHERE barcode = ? LIMIT 1",
+                            "SELECT id, unit FROM products WHERE barcode = ? LIMIT 1",
                             (barcode,),
                         ).fetchone()
 
                         if existing is not None:
+                            if normalize_unit(existing["unit"]) != unit:
+                                if self._product_has_sales(int(existing["id"])):
+                                    raise ValueError(
+                                        "Cannot change the unit of a product with sales history."
+                                    )
                             self.connection.execute(
                                 """
                                 UPDATE products
-                                SET name = ?, category = ?, buy_price = ?, retail_price = ?, stock = ?, stock_qty = ?, cost_price = ?, selling_price = ?
+                                SET name = ?, category = ?, buy_price = ?, retail_price = ?, stock = ?, stock_qty = ?, cost_price = ?, selling_price = ?, unit = ?
                                 WHERE barcode = ?
                                 """,
                                 (
@@ -815,6 +866,7 @@ class InventoryWindow(QWidget):
                                     stock,
                                     buy_price,
                                     retail_price,
+                                    unit,
                                     barcode,
                                 ),
                             )
@@ -823,8 +875,8 @@ class InventoryWindow(QWidget):
                                 """
                                 INSERT INTO products (
                                     barcode, name, category, buy_price, retail_price, wholesale_price,
-                                    stock, stock_qty, cost_price, selling_price, minimum_alert_level, min_stock_alert
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    stock, stock_qty, cost_price, selling_price, minimum_alert_level, min_stock_alert, unit
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 (
                                     barcode,
@@ -839,6 +891,7 @@ class InventoryWindow(QWidget):
                                     retail_price,
                                     0,
                                     5,
+                                    unit,
                                 ),
                             )
                         imported_count += 1
@@ -890,16 +943,24 @@ class InventoryWindow(QWidget):
         if not self._validate_values(values, product_id):
             return
         try:
+            if product is not None and normalize_unit(product["unit"]) != values["unit"]:
+                if self._product_has_sales(int(product_id)):
+                    QMessageBox.warning(
+                        self,
+                        "Unit Cannot Be Changed",
+                        "This item has sales history. Create a new item if its stock unit must change.",
+                    )
+                    return
             with self.connection:
                 if product_id is None:
                     self.connection.execute(
-                        "INSERT INTO products(barcode,name,category,location,brand,supplier_name,supplier_phone,buy_price,retail_price,wholesale_price,stock,minimum_alert_level,min_stock_alert) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (values["barcode"], values["name"], values["category"], values["location"], values["brand"], values["supplier_name"], values["supplier_phone"], values["buy"], values["retail"], values["wholesale"], values["stock"], values["minimum"], values["minimum"]),
+                        "INSERT INTO products(barcode,name,category,location,brand,supplier_name,supplier_phone,buy_price,retail_price,wholesale_price,stock,minimum_alert_level,min_stock_alert,unit) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (values["barcode"], values["name"], values["category"], values["location"], values["brand"], values["supplier_name"], values["supplier_phone"], values["buy"], values["retail"], values["wholesale"], values["stock"], values["minimum"], values["minimum"], values["unit"]),
                     )
                 else:
                     self.connection.execute(
-                        "UPDATE products SET barcode=?,name=?,category=?,location=?,brand=?,supplier_name=?,supplier_phone=?,buy_price=?,retail_price=?,wholesale_price=?,stock=?,minimum_alert_level=?,min_stock_alert=? WHERE id=?",
-                        (values["barcode"] or None, values["name"], values["category"], values["location"], values["brand"], values["supplier_name"], values["supplier_phone"], values["buy"], values["retail"], values["wholesale"], values["stock"], values["minimum"], values["minimum"], product_id),
+                        "UPDATE products SET barcode=?,name=?,category=?,location=?,brand=?,supplier_name=?,supplier_phone=?,buy_price=?,retail_price=?,wholesale_price=?,stock=?,minimum_alert_level=?,min_stock_alert=?,unit=? WHERE id=?",
+                        (values["barcode"] or None, values["name"], values["category"], values["location"], values["brand"], values["supplier_name"], values["supplier_phone"], values["buy"], values["retail"], values["wholesale"], values["stock"], values["minimum"], values["minimum"], values["unit"], product_id),
                     )
             if hasattr(self, "db_manager"):
                 self.db_manager.invalidate_catalog_cache()

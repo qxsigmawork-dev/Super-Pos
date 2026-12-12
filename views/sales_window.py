@@ -48,6 +48,14 @@ from utils.payment_breakdown import resolve_payment_breakdown
 from utils.printer import SuperPOSPrinter
 from utils.smart_search import SmartSearchEngine
 from utils.invoice_snapshot import create_invoice_snapshot, get_invoice_snapshot_for_reprint
+from utils.quantity_units import (
+    UNIT_LABELS,
+    ensure_garment_unit_schema,
+    format_quantity,
+    format_quantity_number,
+    is_valid_quantity,
+    normalize_unit,
+)
 from services.whatsapp_service import MessageQueueManager, format_pakistan_phone
 from services.voice_service import VoiceCommandThread
 from sound_service import play_sale_complete_sound
@@ -56,7 +64,7 @@ from services.calculator import calculate_cart_payload
 
 
 WALK_IN_ID = 0
-HEADERS = ("Barcode", "Item Name", "Unit Price", "Quantity", "Discount %", "Total")
+HEADERS = ("Barcode", "Item Name", "Unit Price", "Quantity", "Discount %", "Total", "Unit")
 
 
 def get_closest_match(spoken_name: str, actual_names_list: list[str]) -> str | None:
@@ -450,6 +458,8 @@ class SalesWindow(QWidget):
             discount_item = self.cart.item(row, 4)
             discount_pct = float(discount_item.text().replace("%", "")) if discount_item else 0.0
             total = self._number(self.cart.item(row, 5))
+            unit_item = self.cart.item(row, 6)
+            unit = normalize_unit(unit_item.text() if unit_item else "pcs")
             barcode_item = self.cart.item(row, 0)
             barcode = barcode_item.text() if barcode_item else ""
             product = self.connection.execute(
@@ -474,6 +484,7 @@ class SalesWindow(QWidget):
                 'total': total,
                 'subtotal': total,
                 'barcode': barcode,
+                'unit': unit,
             })
             total_items += qty
             total_amount += total
@@ -486,7 +497,7 @@ class SalesWindow(QWidget):
             with self.connection:
                 self.connection.execute(
                     "INSERT INTO held_sales(customer_name, total_items, total_amount, cart_data, held_at) VALUES(?, ?, ?, ?, ?)",
-                    (name.strip(), int(total_items), float(total_amount), cart_json, datetime.now().isoformat())
+                    (name.strip(), float(total_items), float(total_amount), cart_json, datetime.now().isoformat())
                 )
             
             # Clear cart and reset
@@ -552,9 +563,10 @@ class SalesWindow(QWidget):
                 self._set_item(row, 0, item_data.get("barcode", ""), item_data.get("product_id"))
                 self._set_item(row, 1, item_data.get("name", "Custom Item"))
                 self._set_item(row, 2, price)
-                self._set_item(row, 3, quantity)
+                self._set_item(row, 3, format_quantity_number(quantity))
                 self._set_item(row, 4, f"{float(item_data.get('discount_percent', 0) or 0):g}%", editable=False)
                 self._set_item(row, 5, subtotal, editable=False)
+                self._set_item(row, 6, normalize_unit(item_data.get("unit")))
             
             self.update_totals()
             QMessageBox.information(self, "Bill Restored", "Held bill has been restored to the cart.")
@@ -677,6 +689,7 @@ class SalesWindow(QWidget):
             cursor.execute("ALTER TABLE sale_items ADD COLUMN cost_price REAL NOT NULL DEFAULT 0")
         if "discount_percent" not in sale_item_columns:
             cursor.execute("ALTER TABLE sale_items ADD COLUMN discount_percent REAL NOT NULL DEFAULT 0")
+        ensure_garment_unit_schema(self.connection)
         
         customer_columns = {row["name"] for row in cursor.execute("PRAGMA table_info(customers)")}
         if "prefix_code" not in customer_columns:
@@ -1401,9 +1414,19 @@ class SalesWindow(QWidget):
         self.search_input.clear(); self.barcode_input.setFocus()
 
     def add_product(self, product: sqlite3.Row, quantity: float = 1) -> None:
+        product_unit = normalize_unit(product["unit"] if "unit" in product.keys() else "pcs")
         for row in range(self.cart.rowCount()):
-            if self.cart.item(row, 0).data(Qt.ItemDataRole.UserRole) == product['id']:
-                self._set_item(row, 3, self._number(self.cart.item(row, 3)) + quantity)
+            if (
+                self.cart.item(row, 0).data(Qt.ItemDataRole.UserRole) == product['id']
+                and normalize_unit(self.cart.item(row, 6).text()) == product_unit
+            ):
+                self._set_item(
+                    row,
+                    3,
+                    format_quantity_number(
+                        self._number(self.cart.item(row, 3)) + quantity
+                    ),
+                )
                 self.recalculate_row(self.cart.item(row, 3))
                 return
         row = self.cart.rowCount(); self.cart.insertRow(row)
@@ -1419,7 +1442,8 @@ class SalesWindow(QWidget):
         if barcode_item is not None:
             barcode_item.setData(Qt.ItemDataRole.UserRole + 1, wholesale_price)
         self._set_item(row, 1, product['name'])
-        self._set_item(row, 2, retail_price, editable=price_editable); self._set_item(row, 3, quantity); self._set_item(row, 4, f"{discount_percent:g}%", editable=discount_editable); self._set_item(row, 5, retail_price * quantity, editable=False)
+        self._set_item(row, 2, retail_price, editable=price_editable); self._set_item(row, 3, format_quantity_number(quantity)); self._set_item(row, 4, f"{discount_percent:g}%", editable=discount_editable); self._set_item(row, 5, retail_price * quantity, editable=False)
+        self._set_item(row, 6, product_unit, editable=False)
         self.recalculate_row(self.cart.item(row, 3))
         if discount_editable:
             self.cart.setCurrentCell(row, 4)
@@ -1439,13 +1463,19 @@ class SalesWindow(QWidget):
         price_input.setRange(0.0, 9999999.99)
         price_input.setDecimals(2)
         price_input.setValue(0.0)
-        quantity_input = QSpinBox()
-        quantity_input.setRange(1, 99999)
+        quantity_input = QDoubleSpinBox()
+        quantity_input.setDecimals(3)
+        quantity_input.setSingleStep(1.0)
+        unit_input = QComboBox()
+        for unit_key in ("pcs", "meter", "gaz"):
+            unit_input.addItem(UNIT_LABELS[unit_key], unit_key)
+        quantity_input.setRange(0.001, 99999)
         quantity_input.setValue(1)
 
         layout.addRow("Product Name", name_input)
         layout.addRow("Unit Price", price_input)
         layout.addRow("Quantity", quantity_input)
+        layout.addRow("Unit", unit_input)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
@@ -1457,17 +1487,26 @@ class SalesWindow(QWidget):
 
         item_name = name_input.text().strip()
         unit_price = float(price_input.value())
-        quantity = int(quantity_input.value())
+        quantity = float(quantity_input.value())
+        unit = normalize_unit(unit_input.currentData())
 
         if not item_name:
             QMessageBox.warning(self, "Missing Item Name", "Please enter a product name for the custom item.")
             return
+        if not is_valid_quantity(quantity, unit):
+            QMessageBox.warning(
+                self, "Invalid Quantity",
+                "Piece quantities must be whole numbers; meter and gaz quantities may be fractional.",
+            )
+            return
 
-        self.add_custom_item(item_name, unit_price, quantity)
+        self.add_custom_item(item_name, unit_price, quantity, unit)
 
-    def add_custom_item(self, name: str, unit_price: float, quantity: int = 1) -> None:
+    def add_custom_item(self, name: str, unit_price: float, quantity: int = 1, unit: str = "pcs") -> None:
         try:
-            product = self.db.add_quick_custom_product(name, unit_price, stock_quantity=10)
+            product = self.db.add_quick_custom_product(
+                name, unit_price, stock_quantity=10, unit=normalize_unit(unit)
+            )
             self.add_product(product, quantity=quantity)
             self.voice_status_label.setText("✅ Custom item stock mein add ho gaya (Stock: 10)")
         except Exception as e:
@@ -1505,6 +1544,13 @@ class SalesWindow(QWidget):
                 "SELECT * FROM products WHERE id=?",
                 (product_id,),
             ).fetchone() if product_id else None
+            unit = (
+                product_info["unit"]
+                if product_info is not None and "unit" in product_info.keys()
+                else self.cart.item(row, 6).text()
+                if self.cart.item(row, 6)
+                else "pcs"
+            )
             items.append({
                 "product_id": product_id,
                 "barcode": self.cart.item(row, 0).text() if self.cart.item(row, 0) else "",
@@ -1512,6 +1558,7 @@ class SalesWindow(QWidget):
                 "category": product_info["category"] if product_info else "Custom",
                 "price": self._number(self.cart.item(row, 2)),
                 "quantity": self._number(self.cart.item(row, 3)),
+                "unit": normalize_unit(unit),
                 "discount_percent": self._number(self.cart.item(row, 4)),
                 "wholesale_price": float(product_info["wholesale_price"] or 0.0) if product_info else 0.0,
                 "cost_price": float(product_info["buy_price"] or 0.0) if product_info else 0.0,
@@ -2005,8 +2052,18 @@ class SalesWindow(QWidget):
                 self.walk_in_name_input.setFocus()
             return
 
+        raw_items = self._cart_raw_items()
+        for item in raw_items:
+            if not is_valid_quantity(item["quantity"], item["unit"]):
+                QMessageBox.warning(
+                    self,
+                    "Invalid Quantity",
+                    f"{item['name']}: Piece quantities must be whole numbers; "
+                    "meter and gaz quantities must be greater than zero and use at most three decimals.",
+                )
+                return
         payload = calculate_cart_payload(
-            self._cart_raw_items(),
+            raw_items,
             bill_discount=self._number(self.retail_bill_discount_input),
             is_wholesale=self.wholesale_radio.isChecked(),
         )
@@ -2077,7 +2134,7 @@ class SalesWindow(QWidget):
                 
                 for item in items:
                     # Store the entered percentage for display and the frozen discounted line total.
-                    self.connection.execute("INSERT INTO sale_items(sale_id,product_id,barcode,item_name,unit_price,quantity,discount,discount_percent,total,cost_price) VALUES(?,?,?,?,?,?,?,?,?,?)", (sale_id, item['product_id'], item['barcode'], item['name'], item['price'], item['quantity'], 0.0, item['discount_percent'], item['total'], item['cost_price']))
+                    self.connection.execute("INSERT INTO sale_items(sale_id,product_id,barcode,item_name,unit_price,quantity,discount,discount_percent,total,cost_price,unit) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (sale_id, item['product_id'], item['barcode'], item['name'], item['price'], item['quantity'], 0.0, item['discount_percent'], item['total'], item['cost_price'], normalize_unit(item.get("unit"))))
                     if item['product_id'] is not None:
                         self.connection.execute("UPDATE products SET stock=stock-? WHERE id=?", (item['quantity'], item['product_id']))
                 self.db_manager.invalidate_catalog_cache()
@@ -2221,6 +2278,7 @@ class SalesWindow(QWidget):
             normalized["unit_price"] = unit_price
             normalized["qty"] = quantity
             normalized["quantity"] = quantity
+            normalized["unit"] = normalize_unit(normalized.get("unit"))
             normalized["discount_percent"] = discount_percent
             normalized["disc_pct"] = discount_percent
             # Preserve the frozen discounted line total from the sale snapshot.
@@ -2233,7 +2291,7 @@ class SalesWindow(QWidget):
         normalized_net = max(0.0, normalized_gross - normalized_discount)
 
         whatsapp_items_summary = ", ".join(
-            f"{item.get('name', 'Item')} x{item.get('qty', item.get('quantity', 1))}"
+            f"{item.get('name', 'Item')} x{format_quantity(item.get('qty', item.get('quantity', 1)), item.get('unit'))}"
             for item in normalized_items[:8]
         )
         if len(normalized_items) > 8:
@@ -2244,6 +2302,7 @@ class SalesWindow(QWidget):
                 {
                     "name": str(item.get("name", "")),
                     "qty": item.get("qty", item.get("quantity", 1)),
+                    "unit": normalize_unit(item.get("unit")),
                     "price": float(item.get("price", 0.0)),
                     "discount_percent": float(item.get("discount_percent", 0.0)),
                     "total": float(item.get("total", 0.0)),

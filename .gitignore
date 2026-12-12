@@ -33,3 +33,6 @@ dist/
 Thumbs.db
 Desktop.ini
 .DS_Store
+credentials.json
+token.json
+client_secret_*.json

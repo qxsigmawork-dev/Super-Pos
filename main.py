@@ -18,11 +18,13 @@ from views.login_window import LoginWindow
 from views.main_window import MainWindow
 from views.activation_window import ActivationWindow, is_activated
 from views.setup_admin_window import SetupAdminWindow, has_registered_users
+from views.system_settings_window import wait_for_google_drive_workers
 from utils.auto_select_inputs import install_numeric_input_auto_select
 from utils.theme_manager import ThemeManager
 from PySide6.QtGui import QIcon
 from database.db_manager import DatabaseManager
 from db_helper import DB_PATH
+from services.google_drive_backup import backup_on_app_exit
 from utils.floating_avatar import AssistantSpeechThread
 
 bridge_process = None
@@ -406,6 +408,8 @@ def main():
         pass
 
     app = QApplication(sys.argv)
+    app.aboutToQuit.connect(wait_for_google_drive_workers)
+    app.aboutToQuit.connect(lambda: backup_on_app_exit(DB_PATH))
     app.aboutToQuit.connect(stop_whatsapp_bridge)
     app.setWindowIcon(QIcon(get_icon_path("assets/logo.ico")))
     if app.windowIcon().isNull():

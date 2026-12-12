@@ -9,6 +9,7 @@ from pathlib import Path
 
 from utils.db_path_resolver import get_resource_path
 from db_helper import DB_PATH
+from utils.quantity_units import normalize_unit
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
     QLabel, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
@@ -109,8 +110,8 @@ class ReportsWindow(QWidget):
         group = QGroupBox("Top Performing & Fast Moving Items")
         layout = QVBoxLayout(group)
         self.top_items_table = QTableWidget()
-        self.top_items_table.setColumnCount(4)
-        self.top_items_table.setHorizontalHeaderLabels(["Item Name", "Quantity Sold", "Total Revenue", "Contribution %"])
+        self.top_items_table.setColumnCount(5)
+        self.top_items_table.setHorizontalHeaderLabels(["Item Name", "Quantity Sold", "Unit", "Total Revenue", "Contribution %"])
         self.top_items_table.setShowGrid(True)
         self.top_items_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.top_items_table)
@@ -399,6 +400,7 @@ class ReportsWindow(QWidget):
                 sale_items_table = 'sales_invoice_items' if 'sales_invoice_items' in [row[0] for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")] else 'sale_items'
                 sale_items_cols = self._get_table_columns(cursor, sale_items_table)
                 sale_id_col = 'sale_id' if 'sale_id' in sale_items_cols else 'invoice_id' if 'invoice_id' in sale_items_cols else None
+                unit_expr = "si.unit" if "unit" in sale_items_cols else "'pcs'"
                 can_join_return_items = (
                     sales_table == "sales"
                     and sale_items_table == "sale_items"
@@ -421,33 +423,36 @@ class ReportsWindow(QWidget):
                             WITH item_activity AS (
                                 SELECT si.item_name AS item_name,
                                        SUM(si.quantity) AS qty,
-                                       SUM(si.total) AS rev
+                                       SUM(si.total) AS rev,
+                                       {unit_expr} AS unit
                                 FROM {sale_items_table} si
                                 JOIN {sales_table} s ON si.{sale_id_col} = s.id
                                 WHERE DATE(s.{date_col}) BETWEEN ? AND ?
-                                GROUP BY si.item_name
+                                GROUP BY si.item_name, unit
                                 UNION ALL
                                 SELECT si.item_name AS item_name,
                                        -SUM(sr.return_quantity) AS qty,
-                                       -SUM(sr.return_amount) AS rev
+                                       -SUM(sr.return_amount) AS rev,
+                                       {unit_expr} AS unit
                                 FROM sale_returns sr
                                 JOIN sale_items si ON si.id = sr.sale_item_id
                                 WHERE DATE(sr.return_date) BETWEEN ? AND ?
-                                GROUP BY si.item_name
+                                GROUP BY si.item_name, unit
                             )
-                            SELECT item_name, SUM(qty) AS qty, SUM(rev) AS rev
+                            SELECT item_name, SUM(qty) AS qty, SUM(rev) AS rev, unit
                             FROM item_activity
-                            GROUP BY item_name
+                            GROUP BY item_name, unit
                             ORDER BY rev DESC
                             LIMIT 10
                         """, (start_date, end_date, start_date, end_date))
                     else:
                         cursor.execute(f"""
-                            SELECT si.item_name, SUM(si.quantity) as qty, SUM(si.total) as rev
+                            SELECT si.item_name, SUM(si.quantity) as qty, SUM(si.total) as rev,
+                                   {unit_expr} AS unit
                             FROM {sale_items_table} si
                             JOIN {sales_table} s ON si.{sale_id_col} = s.id
                             WHERE DATE(s.{date_col}) BETWEEN ? AND ?
-                            GROUP BY si.item_name ORDER BY rev DESC LIMIT 10
+                            GROUP BY si.item_name, unit ORDER BY rev DESC LIMIT 10
                         """, (start_date, end_date))
                     top_items = cursor.fetchall()
                 else:
@@ -456,16 +461,19 @@ class ReportsWindow(QWidget):
                 self.top_items_table.setRowCount(0)
                 for row, item_data in enumerate(top_items):
                     self.top_items_table.insertRow(row)
-                    name, qty, revenue = item_data
+                    name, qty, revenue, unit = item_data
                     contribution = (
                         (float(revenue or 0) / total_period_revenue) * 100
                         if total_period_revenue > 0
                         else 0.0
                     )
                     self.top_items_table.setItem(row, 0, QTableWidgetItem(name or "N/A"))
-                    self.top_items_table.setItem(row, 1, QTableWidgetItem(f"{qty:,}"))
-                    self.top_items_table.setItem(row, 2, QTableWidgetItem(f"Rs. {float(revenue or 0):,.2f}"))
-                    self.top_items_table.setItem(row, 3, QTableWidgetItem(f"{contribution:.2f}%"))
+                    self.top_items_table.setItem(
+                        row, 1, QTableWidgetItem(f"{float(qty or 0):,.3f}".rstrip("0").rstrip("."))
+                    )
+                    self.top_items_table.setItem(row, 2, QTableWidgetItem(normalize_unit(unit)))
+                    self.top_items_table.setItem(row, 3, QTableWidgetItem(f"Rs. {float(revenue or 0):,.2f}"))
+                    self.top_items_table.setItem(row, 4, QTableWidgetItem(f"{contribution:.2f}%"))
         except Exception as e:
             self._show_message("Database Error", f"Failed to load top items: {e}", "critical")
 
@@ -578,7 +586,13 @@ class ReportsWindow(QWidget):
         with sqlite3.connect(self.DB_PATH) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            cursor.execute("SELECT item_name, quantity, unit_price, discount, discount_percent, total FROM sale_items WHERE sale_id=?", (sale_id,))
+            columns = self._get_table_columns(cursor, "sale_items")
+            unit_column = "unit" if "unit" in columns else "'pcs'"
+            cursor.execute(
+                f"SELECT item_name, quantity, unit_price, discount, discount_percent, total, "
+                f"{unit_column} AS unit FROM sale_items WHERE sale_id=?",
+                (sale_id,),
+            )
             return cursor.fetchall()
 
     def _show_sale_preview(self, sale_id: int):
@@ -602,8 +616,8 @@ class ReportsWindow(QWidget):
         header_layout.addWidget(QLabel(f"Credit Amount: Rs. {float(sale.get('credit_amount') or 0):,.2f}"), 2, 1)
         layout.addLayout(header_layout)
 
-        preview_table = QTableWidget(0, 6)
-        preview_table.setHorizontalHeaderLabels(["Item Name", "Quantity", "Unit Price", "Discount %", "Discount Rs", "Total"])
+        preview_table = QTableWidget(0, 7)
+        preview_table.setHorizontalHeaderLabels(["Item Name", "Quantity", "Unit Price", "Discount %", "Discount Rs", "Total", "Unit"])
         preview_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         preview_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -617,6 +631,7 @@ class ReportsWindow(QWidget):
             preview_table.setItem(row_idx, 3, QTableWidgetItem(f"{discount_pct:.2f}%"))
             preview_table.setItem(row_idx, 4, QTableWidgetItem(f"Rs. {float(item['discount'] or 0):,.2f}"))
             preview_table.setItem(row_idx, 5, QTableWidgetItem(f"Rs. {float(item['total'] or 0):,.2f}"))
+            preview_table.setItem(row_idx, 6, QTableWidgetItem(normalize_unit(item["unit"])))
         layout.addWidget(preview_table, 1)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
@@ -643,6 +658,7 @@ class ReportsWindow(QWidget):
                 'items': [{
                     'name': str(item.get('name') or ''),
                     'qty': float(item.get('quantity') or item.get('qty') or 0),
+                    'unit': normalize_unit(item.get('unit')),
                     'price': float(item.get('unit_price') or item.get('price') or 0),
                     'discount': float(item.get('discount') or 0),
                     'discount_percent': float(item.get('discount_percent') or 0.0),

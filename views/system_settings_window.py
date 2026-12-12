@@ -1,17 +1,20 @@
 
 import sys
 import json
+import sqlite3
+import threading
 from pathlib import Path
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QCheckBox, QGridLayout, QGroupBox,
     QMessageBox, QDialog, QDialogButtonBox, QTabWidget, QFormLayout,
-    QTextEdit, QSpinBox, QDoubleSpinBox, QFileDialog
+    QTextEdit, QSpinBox, QDoubleSpinBox, QFileDialog, QInputDialog
 )
 from PySide6.QtPrintSupport import QPrinterInfo
 from PySide6.QtCore import Qt, Signal, QSettings, QThread
 from PySide6.QtGui import QFont, QIcon
 from utils.db_path_resolver import get_resource_path, get_db_connection
+from db_helper import DB_PATH
 from utils.theme_manager import apply_theme, save_theme_preference
 from services.ai_base_service import attach_db_settings, get_gemini_model_candidates
 from utils.khata_reminders import DEFAULT_KHATA_REMINDER_TEMPLATE, setting_is_enabled
@@ -20,6 +23,63 @@ try:
     from google import genai
 except Exception:  # pragma: no cover - dependency may be absent
     genai = None
+
+
+_google_drive_workers = []
+_google_drive_workers_lock = threading.Lock()
+
+
+def wait_for_google_drive_workers() -> None:
+    """Wait for active Drive operations before Qt tears down its worker threads."""
+    with _google_drive_workers_lock:
+        workers = list(_google_drive_workers)
+    for worker in workers:
+        if worker.isRunning() and not worker.wait(120000):
+            print("Google Drive operation is still running; application shutdown will continue.")
+
+
+class GoogleDriveBackupWorker(QThread):
+    result = Signal(str, bool, str, object)
+
+    def __init__(
+        self,
+        operation: str,
+        credentials_path: str,
+        *,
+        database_path: str,
+        file_id: str = "",
+    ):
+        super().__init__()
+        self.operation = operation
+        self.credentials_path = credentials_path
+        self.database_path = database_path
+        self.file_id = file_id
+
+    def run(self) -> None:
+        try:
+            from services.google_drive_backup import GoogleDriveBackupService
+
+            service = GoogleDriveBackupService(
+                self.credentials_path,
+                database_path=self.database_path,
+            )
+            if self.operation == "connect":
+                message = service.connect()
+                payload = None
+            elif self.operation == "backup":
+                message = service.backup_now()
+                payload = None
+            elif self.operation == "list":
+                payload = service.list_backups()
+                message = f"Found {len(payload)} Google Drive backup(s)."
+            elif self.operation == "restore":
+                message = service.restore_backup(self.file_id)
+                payload = None
+            else:
+                raise ValueError(f"Unknown Google Drive operation: {self.operation}")
+            self.result.emit(self.operation, True, message, payload)
+        except Exception as error:
+            self.result.emit(self.operation, False, str(error), None)
 
 
 class GeminiTestWorker(QThread):
@@ -316,7 +376,7 @@ class SystemSettingsWindow(QWidget):
     def _create_backup_tab(self):
         """Creates the 'Database & Backup' tab."""
         widget = QWidget()
-        layout = QFormLayout(widget)
+        layout = QVBoxLayout(widget)
 
         path_layout = QHBoxLayout()
         self.backup_path_input = QLineEdit()
@@ -328,11 +388,321 @@ class SystemSettingsWindow(QWidget):
 
         self.backup_frequency_combo = QComboBox()
         self.backup_frequency_combo.addItems(["On Session Close", "Daily at Night", "Manual Only"])
-        
-        layout.addRow("Auto-Backup Folder Path:", path_layout)
-        layout.addRow("Backup Frequency:", self.backup_frequency_combo)
-        
+
+        local_group = QGroupBox("Local Database Backup")
+        local_layout = QFormLayout(local_group)
+        local_layout.addRow("Auto-Backup Folder Path:", path_layout)
+        local_layout.addRow("Backup Frequency:", self.backup_frequency_combo)
+        layout.addWidget(local_group)
+
+        drive_group = QGroupBox("Google Drive Cloud Backup")
+        drive_layout = QVBoxLayout(drive_group)
+        drive_instructions = QLabel(
+            "Choose your Google OAuth Desktop credentials.json file. "
+            "The backup contains all POS database data; your account token is saved locally "
+            "in your Windows user profile."
+        )
+        drive_instructions.setWordWrap(True)
+        drive_layout.addWidget(drive_instructions)
+
+        self.google_drive_credentials_input = QLineEdit()
+        self.google_drive_credentials_input.setReadOnly(True)
+        self.google_drive_credentials_input.setPlaceholderText("No credentials.json selected")
+        credentials_row = QHBoxLayout()
+        credentials_row.addWidget(self.google_drive_credentials_input)
+        self.google_drive_connect_button = QPushButton("Connect Google Drive")
+        self.google_drive_connect_button.clicked.connect(self._connect_google_drive)
+        credentials_row.addWidget(self.google_drive_connect_button)
+        drive_layout.addLayout(credentials_row)
+
+        self.google_drive_status_label = QLabel("Google Drive is not connected.")
+        self.google_drive_status_label.setWordWrap(True)
+        self.google_drive_status_label.setStyleSheet("color: #475569; font-weight: 600;")
+        drive_layout.addWidget(self.google_drive_status_label)
+
+        self.google_drive_auto_backup_check = QCheckBox(
+            "Auto-backup on app exit"
+        )
+        self.google_drive_auto_backup_check.toggled.connect(
+            self._save_google_drive_auto_backup_setting
+        )
+        drive_layout.addWidget(self.google_drive_auto_backup_check)
+
+        drive_actions = QHBoxLayout()
+        self.google_drive_backup_button = QPushButton("Backup Now")
+        self.google_drive_backup_button.clicked.connect(self._backup_google_drive_now)
+        self.google_drive_restore_button = QPushButton("Restore Backup")
+        self.google_drive_restore_button.clicked.connect(self._choose_google_drive_restore)
+        drive_actions.addWidget(self.google_drive_backup_button)
+        drive_actions.addWidget(self.google_drive_restore_button)
+        drive_layout.addLayout(drive_actions)
+        layout.addWidget(drive_group)
+        layout.addStretch()
+
         return widget
+
+    def _get_google_drive_setting(self, key: str, default: str = "") -> str:
+        if self.db is not None and hasattr(self.db, "get_setting"):
+            return self.db.get_setting(key, default)
+        connection = get_db_connection()
+        try:
+            row = connection.execute(
+                "SELECT value FROM app_settings WHERE key = ?", (key,)
+            ).fetchone()
+            return default if row is None or row[0] is None else str(row[0])
+        except sqlite3.OperationalError as error:
+            if "no such table" in str(error).lower():
+                return default
+            raise
+        finally:
+            connection.close()
+
+    def _set_google_drive_setting(self, key: str, value: str) -> None:
+        if self.db is not None and hasattr(self.db, "set_setting"):
+            self.db.set_setting(key, value)
+            return
+        connection = get_db_connection()
+        try:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS app_settings "
+                "(key TEXT PRIMARY KEY, value TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO app_settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def _load_google_drive_settings(self) -> None:
+        from services.google_drive_backup import get_google_drive_token_path
+
+        credentials_path = self._get_google_drive_setting(
+            "google_drive_credentials_path"
+        )
+        self.google_drive_credentials_input.setText(credentials_path)
+        auto_backup = self._get_google_drive_setting(
+            "google_drive_auto_backup_on_exit", "false"
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        self.google_drive_auto_backup_check.setChecked(auto_backup)
+        last_backup_status = self._get_google_drive_setting(
+            "google_drive_last_backup_status"
+        )
+        if last_backup_status:
+            self.google_drive_status_label.setText(
+                f"Last backup: {last_backup_status}"
+            )
+            status_color = (
+                "#B91C1C"
+                if "failed" in last_backup_status.lower()
+                or "not configured" in last_backup_status.lower()
+                or "timed out" in last_backup_status.lower()
+                else "#15803D"
+            )
+            self.google_drive_status_label.setStyleSheet(
+                f"color: {status_color}; font-weight: 700;"
+            )
+        elif get_google_drive_token_path().is_file():
+            self.google_drive_status_label.setText(
+                "Google Drive token saved. Use Backup Now or Restore Backup to verify access."
+            )
+            self.google_drive_status_label.setStyleSheet(
+                "color: #15803D; font-weight: 700;"
+            )
+
+    def _save_google_drive_auto_backup_setting(self, enabled: bool) -> None:
+        try:
+            self._set_google_drive_setting(
+                "google_drive_auto_backup_on_exit", str(enabled).lower()
+            )
+        except Exception as error:
+            self.google_drive_status_label.setText(
+                f"Could not save auto-backup setting: {error}"
+            )
+            self.google_drive_status_label.setStyleSheet(
+                "color: #B91C1C; font-weight: 700;"
+            )
+
+    def _connect_google_drive(self) -> None:
+        credentials_path = self.google_drive_credentials_input.text().strip()
+        if not credentials_path or not Path(credentials_path).is_file():
+            credentials_path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Select Google OAuth Desktop credentials.json",
+                str(Path.home()),
+                "JSON files (credentials.json *.json)",
+            )
+        if not credentials_path:
+            return
+        try:
+            self._set_google_drive_setting(
+                "google_drive_credentials_path", credentials_path
+            )
+        except Exception as error:
+            QMessageBox.critical(
+                self, "Google Drive", f"Could not save the credentials file path:\n{error}"
+            )
+            return
+        self.google_drive_credentials_input.setText(credentials_path)
+        self._start_google_drive_operation("connect")
+
+    def _backup_google_drive_now(self) -> None:
+        self._start_google_drive_operation("backup")
+
+    def _choose_google_drive_restore(self) -> None:
+        self._start_google_drive_operation("list")
+
+    def _start_google_drive_operation(self, operation: str, *, file_id: str = "") -> None:
+        credentials_path = self.google_drive_credentials_input.text().strip()
+        if not credentials_path:
+            credentials_path = self._get_google_drive_setting(
+                "google_drive_credentials_path"
+            )
+        if not credentials_path:
+            QMessageBox.warning(
+                self,
+                "Google Drive Not Connected",
+                "Select credentials.json and connect your Google Drive account first.",
+            )
+            return
+
+        buttons = (
+            self.google_drive_connect_button,
+            self.google_drive_backup_button,
+            self.google_drive_restore_button,
+        )
+        for button in buttons:
+            button.setEnabled(False)
+        self.google_drive_status_label.setText(
+            "Connecting to Google Drive..." if operation == "connect"
+            else "Working with Google Drive..."
+        )
+        self.google_drive_status_label.setStyleSheet(
+            "color: #2563EB; font-weight: 600;"
+        )
+
+        worker = GoogleDriveBackupWorker(
+            operation,
+            credentials_path,
+            database_path=DB_PATH,
+            file_id=file_id,
+        )
+        worker.setParent(self)
+        self._google_drive_worker = worker
+        with _google_drive_workers_lock:
+            _google_drive_workers.append(worker)
+        worker.result.connect(self._handle_google_drive_result)
+        worker.finished.connect(
+            lambda current=worker: SystemSettingsWindow._release_google_drive_worker(current)
+        )
+        worker.start()
+
+    @staticmethod
+    def _release_google_drive_worker(worker: GoogleDriveBackupWorker) -> None:
+        with _google_drive_workers_lock:
+            if worker in _google_drive_workers:
+                _google_drive_workers.remove(worker)
+        worker.deleteLater()
+
+    def _handle_google_drive_result(
+        self,
+        operation: str,
+        success: bool,
+        message: str,
+        payload: object,
+    ) -> None:
+        for button in (
+            self.google_drive_connect_button,
+            self.google_drive_backup_button,
+            self.google_drive_restore_button,
+        ):
+            button.setEnabled(True)
+
+        if not success:
+            status = f"Google Drive error (check your internet connection and account): {message}"
+            self.google_drive_status_label.setText(status)
+            self.google_drive_status_label.setStyleSheet(
+                "color: #B91C1C; font-weight: 700;"
+            )
+            if operation == "backup":
+                try:
+                    self._set_google_drive_setting(
+                        "google_drive_last_backup_status", f"Backup failed: {message}"
+                    )
+                except Exception as error:
+                    self.google_drive_status_label.setText(
+                        f"{status}\nCould not save status: {error}"
+                    )
+            QMessageBox.warning(self, "Google Drive", status)
+            return
+
+        if operation == "list":
+            backups = payload if isinstance(payload, list) else []
+            if not backups:
+                self.google_drive_status_label.setText("No Google Drive backups were found.")
+                self.google_drive_status_label.setStyleSheet(
+                    "color: #475569; font-weight: 600;"
+                )
+                return
+            labels = [str(item.get("name", "Unnamed backup")) for item in backups]
+            selected, accepted = QInputDialog.getItem(
+                self, "Restore Google Drive Backup", "Choose a backup:", labels, 0, False
+            )
+            if not accepted:
+                self.google_drive_status_label.setText(
+                    "Restore cancelled. No database changes were made."
+                )
+                return
+            selected_backup = backups[labels.index(selected)]
+            confirmation = QMessageBox.question(
+                self,
+                "Confirm Database Restore",
+                "Restoring this backup replaces the current POS data. "
+                "A local safety copy will be created first, and Google Drive connection "
+                "settings will be kept. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if confirmation == QMessageBox.StandardButton.Yes:
+                self._start_google_drive_operation(
+                    "restore", file_id=str(selected_backup["id"])
+                )
+            else:
+                self.google_drive_status_label.setText(
+                    "Restore cancelled. No database changes were made."
+                )
+            return
+
+        self.google_drive_status_label.setText(message)
+        self.google_drive_status_label.setStyleSheet(
+            "color: #15803D; font-weight: 700;"
+        )
+        if operation == "backup":
+            try:
+                self._set_google_drive_setting(
+                    "google_drive_last_backup_status", message
+                )
+            except Exception as error:
+                self.google_drive_status_label.setText(
+                    f"{message}\nCould not save status: {error}"
+                )
+        if operation == "restore":
+            if self.db is not None and hasattr(self.db, "invalidate_catalog_cache"):
+                self.db.invalidate_catalog_cache()
+            self.settings_saved.emit()
+
+    def closeEvent(self, event) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            with _google_drive_workers_lock:
+                workers = list(_google_drive_workers)
+            for worker in workers:
+                if worker.parent() is self:
+                    worker.setParent(app)
+        event.accept()
+
 
     def _create_ai_tab(self):
         """Creates the AI settings tab."""
@@ -740,6 +1110,7 @@ class SystemSettingsWindow(QWidget):
         except (json.JSONDecodeError, IOError) as e:
             QMessageBox.warning(self, "Load Error", f"Could not load settings file: {e}. Loading default settings.")
             self._populate_ui_from_settings(self.DEFAULT_SETTINGS)
+        self._load_google_drive_settings()
 
     def _save_settings(self):
         """Saves the current settings to config.json and the SQLite settings table."""

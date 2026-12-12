@@ -15,6 +15,7 @@ from utils.db_path_resolver import get_resource_path
 from utils.payment_breakdown import resolve_payment_breakdown
 from services.print_service import print_thermal_receipt as _print_html_to_windows_spooler
 from database.db_manager import get_shop_metadata
+from utils.quantity_units import format_quantity, normalize_unit
 
 from PySide6.QtPrintSupport import QPrinterInfo
 
@@ -124,6 +125,7 @@ def _resolve_receipt_item(item: dict[str, Any]) -> dict[str, Any]:
         return {
             "name": item.get("name", "Unknown Item"),
             "qty": quantity,
+            "unit": normalize_unit(item.get("unit")),
             "price": effective_price,
             "total": item_total,
             "discount_percent": 0.0,
@@ -136,6 +138,7 @@ def _resolve_receipt_item(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "name": item.get("name", "Unknown Item"),
         "qty": quantity,
+        "unit": normalize_unit(item.get("unit")),
         "price": retail_price,
         "total": item_total,
         "discount_percent": discount_percent,
@@ -225,7 +228,7 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
 
             items_html += f"""        <tr>
             <td style="width:45%; text-align:left; border-right:1px solid #000000; padding:2px 2px; font-weight:600; word-wrap: break-word; overflow-wrap: anywhere; white-space: normal;">{item_name}</td>
-            <td style="width:12%; text-align:center; border-right:1px solid #000000; padding:2px 2px; font-weight:600;">{qty:g}</td>
+            <td style="width:12%; text-align:center; border-right:1px solid #000000; padding:2px 2px; font-weight:600;">{html.escape(format_quantity(qty, normalized_item.get("unit")))}</td>
             <td style="width:21%; text-align:right; border-right:1px solid #000000; padding:2px 3px 2px 2px; font-weight:600;">{price:,.2f}</td>
             <td style="width:22%; text-align:right; padding:2px 3px 2px 2px; font-weight:600;">{item_total:,.2f}</td>
         </tr>
@@ -251,7 +254,15 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
     
     # Calculate total items count and total quantity
     total_items = len(items) if items else 0
-    total_quantity = sum(_safe_float(item.get("qty", item.get("quantity", 1))) for item in items) if items else 0
+    quantity_totals: dict[str, float] = {}
+    for item in items:
+        unit = normalize_unit(item.get("unit"))
+        quantity_totals[unit] = quantity_totals.get(unit, 0.0) + _safe_float(
+            item.get("qty", item.get("quantity", 1))
+        )
+    quantity_summary = ", ".join(
+        format_quantity(quantity, unit) for unit, quantity in sorted(quantity_totals.items())
+    ) or "0 pcs"
     
     # Build conditional discount row
     discount_row = ""
@@ -455,7 +466,7 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
         <thead>
             <tr>
                 <th style="width: 45%; text-align:left;">ITEM</th>
-                <th style="width: 12%; text-align:center;">QTY</th>
+                <th style="width: 12%; text-align:center;">QTY / UNIT</th>
                 <th style="width: 21%; text-align:right;">RATE</th>
                 <th style="width: 22%; text-align:right;">TOTAL</th>
             </tr>
@@ -467,7 +478,7 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
 
     <table class="totals" cellspacing="0" cellpadding="0">
         <tr class="summary-row">
-            <td colspan="2" style="text-align:left;">TOTAL ITEMS: {total_items} | QTY: {total_quantity:g}</td>
+            <td colspan="2" style="text-align:left;">TOTAL ITEMS: {total_items} | QTY: {html.escape(quantity_summary)}</td>
         </tr>
         <tr class="summary-row">
             <td style="text-align:left;">GROSS TOTAL</td>

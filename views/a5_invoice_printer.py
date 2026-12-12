@@ -5,6 +5,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from utils.quantity_units import format_quantity, normalize_unit
 
 from utils.db_path_resolver import get_resource_path
 from utils.payment_breakdown import resolve_payment_breakdown
@@ -100,7 +101,7 @@ def _item_quantity(item: dict[str, Any]) -> float:
     return 1.0
 
 
-def _receipt_item_price_and_discount(item: dict[str, Any]) -> dict[str, float | int]:
+def _receipt_item_price_and_discount(item: dict[str, Any]) -> dict[str, Any]:
     """Normalize the item price/discount values for receipt presentation.
 
     The displayed price is always the cart's retail baseline; the percentage and
@@ -125,6 +126,7 @@ def _receipt_item_price_and_discount(item: dict[str, Any]) -> dict[str, float | 
 
     return {
         "quantity": quantity,
+        "unit": normalize_unit(item.get("unit")),
         "price": retail_price,
         "discount_percent": discount_percent,
         "disc_amount": _item_discount_amount(item),
@@ -278,7 +280,7 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
         header_cells = (
             f'<td width="6%" style="border:{BORDER}; padding:6px; text-align:center;">No</td>'
             f'<td width="40%" style="border:{BORDER}; padding:6px; text-align:left;">Item Description</td>'
-            f'<td width="9%" style="border:{BORDER}; padding:6px; text-align:center;">Qty</td>'
+            f'<td width="9%" style="border:{BORDER}; padding:6px; text-align:center;">Qty / Unit</td>'
             f'<td width="15%" style="border:{BORDER}; padding:6px; text-align:right;">Price</td>'
             f'<td width="13%" style="border:{BORDER}; padding:6px; text-align:right;">Disc (%)</td>'
             f'<td width="17%" style="border:{BORDER}; padding:6px; text-align:right;">Total</td>'
@@ -287,7 +289,7 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
         header_cells = (
             f'<td width="7%" style="border:{BORDER}; padding:6px; text-align:center;">No</td>'
             f'<td width="50%" style="border:{BORDER}; padding:6px; text-align:left;">Item Description</td>'
-            f'<td width="10%" style="border:{BORDER}; padding:6px; text-align:center;">Qty</td>'
+            f'<td width="10%" style="border:{BORDER}; padding:6px; text-align:center;">Qty / Unit</td>'
             f'<td width="16.5%" style="border:{BORDER}; padding:6px; text-align:right;">Price</td>'
             f'<td width="16.5%" style="border:{BORDER}; padding:6px; text-align:right;">Total</td>'
         )
@@ -322,7 +324,7 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
             "<tr>"
             f"<td style=\"{cell_style} text-align:center;\">{html.escape(str(index))}</td>"
             f"<td style=\"{cell_style} text-align:left;\">{html.escape(name)}</td>"
-            f"<td style=\"{cell_style} text-align:center;\">{html.escape(str(qty))}</td>"
+            f"<td style=\"{cell_style} text-align:center;\">{html.escape(format_quantity(qty, normalized_item.get('unit')))}</td>"
             f"<td style=\"{cell_style} text-align:right;\">{format_money(price)}</td>"
             f"{discount_cell}"
             f"<td style=\"{cell_style} text-align:right;\">{format_money(total)}</td>"

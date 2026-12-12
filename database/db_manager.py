@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from services.calculator import calculate_cart_payload
+from utils.quantity_units import is_valid_quantity, normalize_unit
 
 
 def get_shop_metadata() -> dict[str, str]:
@@ -176,9 +177,14 @@ class DatabaseManager:
             "supplier_phone", "buy_price", "retail_price", "wholesale_price",
             "stock", "minimum_alert_level", "min_stock_alert", "stock_quantity",
         ]
+        product_columns = {
+            row[1] for row in self.connection.execute("PRAGMA table_info(products)")
+        }
+        if "unit" in product_columns:
+            columns.append("unit")
         values = []
         for column in columns:
-            values.append(product_data.get(column))
+            values.append(product_data.get(column, "pcs" if column == "unit" else None))
         try:
             with self.connection:
                 cursor = self.connection.execute(
@@ -197,6 +203,7 @@ class DatabaseManager:
         cost_price: float = 0.0,
         stock_quantity: float = 10,
         category: str = "Custom",
+        unit: str = "pcs",
     ) -> dict[str, Any]:
         """Create a catalog product for an item entered directly at checkout."""
         product_columns = {
@@ -209,6 +216,8 @@ class DatabaseManager:
             raise sqlite3.OperationalError("Products table is missing required custom-item columns")
 
         insert_columns = ["name", "barcode", "retail_price", cost_column, stock_column, "category"]
+        if "unit" in product_columns:
+            insert_columns.append("unit")
         insert_sql = (
             f"INSERT INTO products ({', '.join(insert_columns)}) "
             f"VALUES ({', '.join('?' for _ in insert_columns)})"
@@ -217,9 +226,15 @@ class DatabaseManager:
             barcode = f"CUST-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6].upper()}"
             try:
                 with self.connection:
+                    values = (
+                        str(name).strip(), barcode, float(retail_price), float(cost_price),
+                        float(stock_quantity), category,
+                    )
+                    if "unit" in product_columns:
+                        values += (unit,)
                     cursor = self.connection.execute(
                         insert_sql,
-                        (str(name).strip(), barcode, float(retail_price), float(cost_price), float(stock_quantity), category),
+                        values,
                     )
                 self.invalidate_catalog_cache()
                 product = self.connection.execute(
@@ -328,9 +343,11 @@ class DatabaseManager:
         self.ensure_customer_balance_columns()
         from utils.khata_reminders import ensure_khata_reminder_schema
         from utils.module_permissions import ensure_user_permissions_schema
+        from utils.quantity_units import ensure_garment_unit_schema
 
         ensure_khata_reminder_schema(self.connection)
         ensure_user_permissions_schema(self.connection)
+        ensure_garment_unit_schema(self.connection)
 
     def ensure_customer_balance_columns(self) -> None:
         """Create or migrate any customer balance columns used across the app."""
@@ -969,18 +986,48 @@ class DatabaseManager:
                     raise ValueError("Invoice not found.")
                 resolved_sale_id, resolved_invoice_id = resolved_sale["id"], resolved_sale["invoice_no"]
 
+                stock_deltas: dict[int, float] = {}
+                for old_item in connection.execute(
+                    "SELECT product_id, quantity FROM sale_items WHERE sale_id = ?",
+                    (resolved_sale_id,),
+                ).fetchall():
+                    if old_item["product_id"] is not None:
+                        product_id = int(old_item["product_id"])
+                        stock_deltas[product_id] = (
+                            stock_deltas.get(product_id, 0.0)
+                            + float(old_item["quantity"] or 0.0)
+                        )
+
                 connection.execute("DELETE FROM sale_items WHERE sale_id = ?", (resolved_sale_id,))
                 insert_columns = [
                     "sale_id", "product_id", "barcode", "item_name", "unit_price",
                     "quantity", "discount", "discount_percent", "total", "cost_price",
+                    "unit",
                 ]
                 insert_columns = [column for column in insert_columns if column in item_columns]
                 for item in items_list:
                     quantity = max(0.0, float(item.get("quantity", item.get("qty", 0)) or 0.0))
                     price = max(0.0, float(item.get("unit_price", item.get("price", 0)) or 0.0))
+                    unit = normalize_unit(item.get("unit"))
+                    if not is_valid_quantity(quantity, unit):
+                        raise ValueError("Invoice quantities must be positive; pieces must be whole numbers.")
+                    product_id = item.get("product_id")
+                    if product_id is not None:
+                        product_columns = {
+                            row[1] for row in connection.execute("PRAGMA table_info(products)")
+                        }
+                        if "unit" in product_columns:
+                            product = connection.execute(
+                                "SELECT unit FROM products WHERE id = ?", (product_id,)
+                            ).fetchone()
+                            if product is None or normalize_unit(product["unit"]) != unit:
+                                raise ValueError("Invoice item unit does not match its inventory unit.")
+                        stock_deltas[int(product_id)] = (
+                            stock_deltas.get(int(product_id), 0.0) - quantity
+                        )
                     values = {
                         "sale_id": resolved_sale_id,
-                        "product_id": item.get("product_id"),
+                        "product_id": product_id,
                         "barcode": item.get("barcode"),
                         "item_name": item.get("item_name", item.get("name", "Custom Item")),
                         "unit_price": price,
@@ -989,11 +1036,22 @@ class DatabaseManager:
                         "discount_percent": float(item.get("discount_percent", 0.0) or 0.0),
                         "total": max(0.0, float(item.get("total", quantity * price) or 0.0)),
                         "cost_price": float(item.get("cost_price", 0.0) or 0.0),
+                        "unit": unit,
                     }
                     connection.execute(
                         f"INSERT INTO sale_items ({', '.join(insert_columns)}) VALUES ({', '.join('?' for _ in insert_columns)})",
                         tuple(values[column] for column in insert_columns),
                     )
+
+                product_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(products)")
+                }
+                if "stock" in product_columns:
+                    for product_id, delta in stock_deltas.items():
+                        connection.execute(
+                            "UPDATE products SET stock = COALESCE(stock, 0) + ? WHERE id = ?",
+                            (delta, product_id),
+                        )
 
                 updates = []
                 parameters: list[Any] = []
@@ -1094,6 +1152,7 @@ class DatabaseManager:
                 "item_name": str(item.get("item_name") or item.get("name") or "Custom Item"),
                 "qty": quantity,
                 "quantity": quantity,
+                "unit": str(item.get("unit") or "pcs"),
                 "price": unit_price,
                 "unit_price": unit_price,
                 "discount": float(item.get("discount") or 0.0),

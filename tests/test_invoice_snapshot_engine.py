@@ -52,6 +52,7 @@ class InvoiceSnapshotEngineTests(unittest.TestCase):
             )
             """
         )
+        self.conn.execute("ALTER TABLE sale_items ADD COLUMN unit TEXT NOT NULL DEFAULT 'pcs'")
 
     def test_snapshot_payload_is_deterministic_and_hashable(self):
         sale_id = self.conn.execute(
@@ -63,6 +64,10 @@ class InvoiceSnapshotEngineTests(unittest.TestCase):
             (sale_id, 77, 'B001', 'Notebook', 200.0, 5, 0.0, 0.0, 1000.0, 120.0),
         )
         self.conn.execute(
+            "UPDATE sale_items SET unit = 'meter' WHERE sale_id = ? AND product_id = 77",
+            (sale_id,),
+        )
+        self.conn.execute(
             "INSERT INTO sale_items(sale_id, product_id, barcode, item_name, unit_price, quantity, discount, discount_percent, total, cost_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (sale_id, 88, 'B002', 'Pen', 80.0, 5, 0.0, 0.0, 400.0, 50.0),
         )
@@ -70,6 +75,7 @@ class InvoiceSnapshotEngineTests(unittest.TestCase):
         payload = build_invoice_snapshot_payload(self.conn, sale_id, shop_info={'business_name': 'Test Shop'})
         self.assertEqual(payload['invoice_no'], 'SS-000001')
         self.assertEqual(len(payload['items']), 2)
+        self.assertEqual(payload['items'][0]['unit'], 'meter')
         self.assertIn('snapshot_hash', payload)
         self.assertTrue(payload['snapshot_hash'])
 

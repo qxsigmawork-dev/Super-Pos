@@ -6,6 +6,8 @@ from datetime import datetime
 from hashlib import sha256
 from typing import Any
 
+from utils.quantity_units import normalize_unit
+
 
 def ensure_invoice_snapshot_schema(conn: sqlite3.Connection) -> None:
     """Create the immutable invoice snapshot table if it does not exist."""
@@ -50,6 +52,7 @@ def _normalize_item_snapshot(item: sqlite3.Row | dict[str, Any]) -> dict[str, An
         "name": str(raw.get("item_name") or raw.get("name") or "Custom Item"),
         "quantity": float(quantity),
         "qty": float(quantity),
+        "unit": normalize_unit(raw.get("unit")),
         "unit_price": float(unit_price),
         "price": float(unit_price),
         "discount": float(discount),
