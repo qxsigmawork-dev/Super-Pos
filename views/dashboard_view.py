@@ -271,12 +271,29 @@ class DashboardView(QWidget):
             return
         if self.system_settings_window is None:
             self.system_settings_window = SystemSettingsWindow()
+            self.system_settings_window.settings_saved.connect(
+                self._refresh_sales_preferences
+            )
+            self.system_settings_window.voice_item_add_toggled.connect(
+                self._set_sales_voice_item_add_enabled
+            )
             self.system_settings_window.destroyed.connect(
                 lambda: setattr(self, "system_settings_window", None)
+            )
+            self.system_settings_window.destroyed.connect(
+                lambda *_args: self._refresh_sales_preferences()
             )
         self.system_settings_window.show()
         self.system_settings_window.raise_()
         self.system_settings_window.activateWindow()
+
+    def _set_sales_voice_item_add_enabled(self, enabled: bool) -> None:
+        if self.sales_window is not None:
+            self.sales_window.set_voice_item_add_enabled(enabled)
+
+    def _refresh_sales_preferences(self) -> None:
+        if self.sales_window is not None:
+            self.sales_window.refresh_runtime_settings()
 
     def open_db_config(self):
         """Open the database configuration module."""

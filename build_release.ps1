@@ -80,6 +80,7 @@ $arguments = @(
     "--noconfirm",
     "--clean",
     "--onedir",
+    "--windowed",
     "--name", "Super_POS",
     "--icon", (Join-Path $repositoryRoot "app_logo.ico"),
     "--distpath", $releaseRoot,
@@ -120,6 +121,7 @@ if (-not (Test-Path -LiteralPath $executablePath -PathType Leaf)) {
 if (Test-Path -LiteralPath $archivePath) {
     Remove-Item -LiteralPath $archivePath -Force
 }
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::Open(
     $archivePath,
@@ -133,6 +135,18 @@ $excludedNames = @(
     "license.key",
     "token.json"
 )
+$excludedDirectories = @(
+    "auth_info_baileys",
+    "whatsapp_auth",
+    "__pycache__",
+    "__tests__",
+    "test",
+    "tests",
+    "test-data",
+    "test_data",
+    "testdata",
+    "logs"
+)
 try {
     $applicationRoot = [System.IO.Path]::GetFullPath($applicationOutput).TrimEnd('\') + '\'
     $files = Get-ChildItem -LiteralPath $applicationOutput -File -Recurse -Force
@@ -142,11 +156,12 @@ try {
         $leafName = $segments[-1].ToLowerInvariant()
         if ($excludedNames -contains $leafName -or
             $leafName.EndsWith(".db") -or
+            $leafName.EndsWith(".sqlite") -or
+            $leafName.EndsWith(".sqlite3") -or
+            $leafName.EndsWith(".log") -or
             $leafName.EndsWith(".pyc") -or
             $leafName.EndsWith(".pyo") -or
-            ($segments -contains "auth_info_baileys") -or
-            ($segments -contains "whatsapp_auth") -or
-            ($segments -contains "__pycache__")) {
+            (@($segments | Where-Object { $excludedDirectories -contains $_ }).Count -gt 0)) {
             continue
         }
         $entryName = $relativePath -replace '\\', '/'

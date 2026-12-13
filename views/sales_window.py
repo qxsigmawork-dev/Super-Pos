@@ -394,18 +394,26 @@ class SalesWindow(QWidget):
         value = self.db.get_setting(key, "false")
         return str(value).strip().casefold() in {"1", "true", "yes", "on"}
 
+    def set_voice_item_add_enabled(self, enabled: bool) -> None:
+        """Apply the AI Voice preference to the current counter widgets."""
+        self.voice_item_add_enabled = bool(enabled)
+        if hasattr(self, "btn_voice_order"):
+            self.btn_voice_order.setVisible(self.voice_item_add_enabled)
+        if hasattr(self, "voice_status_label"):
+            self.voice_status_label.setVisible(self.voice_item_add_enabled)
+        if hasattr(self, "voice_action"):
+            self.voice_action.setEnabled(self.voice_item_add_enabled)
+
     def refresh_runtime_settings(self) -> None:
         """Apply operational preferences changed while this counter is open."""
-        self.voice_item_add_enabled = self._setting_enabled("enable_voice_item_add")
+        self.set_voice_item_add_enabled(
+            self._setting_enabled("enable_voice_item_add")
+        )
         self.send_bill_message_on_checkout = self._setting_enabled(
             "send_bill_message_on_checkout"
         )
         mode = self.db.get_setting("default_billing_mode", "Retail").strip().title()
         self.default_billing_mode = mode if mode in {"Retail", "Wholesale"} else "Retail"
-        if hasattr(self, "btn_voice_order"):
-            self.btn_voice_order.setVisible(self.voice_item_add_enabled)
-            self.voice_status_label.setVisible(self.voice_item_add_enabled)
-            self.voice_action.setEnabled(self.voice_item_add_enabled)
         if hasattr(self, "cart") and self.cart.rowCount() == 0:
             self.wholesale_radio.setChecked(self.default_billing_mode == "Wholesale")
             self.retail_radio.setChecked(self.default_billing_mode != "Wholesale")
@@ -869,6 +877,7 @@ class SalesWindow(QWidget):
         self.voice_action = self._create_shortcut_sequence("F5", self.toggle_voice_listening)
         self.voice_action.setEnabled(self.voice_item_add_enabled)
         self.addAction(self.voice_action)
+        self.set_voice_item_add_enabled(self.voice_item_add_enabled)
         self.shortcut_print_a5 = QShortcut(QKeySequence("Ctrl+P"), self)
         self.shortcut_print_a5.activated.connect(self._checkout_a5)
         self.shortcut_search_by_name = QShortcut(QKeySequence("Ctrl+S"), self)

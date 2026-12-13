@@ -11,6 +11,27 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+
+def _configure_windowed_stdio() -> None:
+    """Keep print-based startup diagnostics safe and available without a console."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+
+    log_root = Path(
+        os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+    )
+    log_path = log_root / "SuperPOS" / "logs" / "startup.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stream = log_path.open("a", encoding="utf-8", buffering=1)
+    except OSError:
+        stream = open(os.devnull, "w", encoding="utf-8", buffering=1)
+    sys.stdout = stream
+    sys.stderr = stream
+
+
+_configure_windowed_stdio()
+
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtCore import QObject, Qt
 

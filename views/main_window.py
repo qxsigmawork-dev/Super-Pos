@@ -852,8 +852,22 @@ class MainDashboardView(QWidget):
             settings_window, "_sales_preferences_connected", False
         ):
             settings_window.settings_saved.connect(self._refresh_sales_preferences)
+            settings_window.voice_item_add_toggled.connect(
+                self._set_sales_voice_item_add_enabled
+            )
+            settings_window.destroyed.connect(
+                lambda *_args: self._refresh_sales_preferences()
+            )
             settings_window._sales_preferences_connected = True
         return settings_window
+
+    def _set_sales_voice_item_add_enabled(self, enabled: bool) -> None:
+        sales_window = self.active_windows.get("sales_counter")
+        if (
+            self._is_valid_qt_object(sales_window)
+            and hasattr(sales_window, "set_voice_item_add_enabled")
+        ):
+            sales_window.set_voice_item_add_enabled(enabled)
 
     def _refresh_sales_preferences(self) -> None:
         sales_window = self.active_windows.get("sales_counter")

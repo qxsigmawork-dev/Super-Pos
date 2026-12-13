@@ -270,6 +270,7 @@ class SystemSettingsWindow(QWidget):
     Settings are persisted to a JSON file.
     """
     settings_saved = Signal()
+    voice_item_add_toggled = Signal(bool)
     CONFIG_FILE = Path(__file__).resolve().parent.parent / "config.json"
 
     DEFAULT_SETTINGS = {
@@ -997,6 +998,9 @@ class SystemSettingsWindow(QWidget):
         self.default_billing_mode_combo.addItems(["Retail", "Wholesale"])
         self.enable_voice_item_add_check = QCheckBox(
             "Enable AI Voice Item Add in the Sales Counter"
+        )
+        self.enable_voice_item_add_check.toggled.connect(
+            self.voice_item_add_toggled.emit
         )
         self.send_bill_message_on_checkout_check = QCheckBox(
             "Send bill message to customer on checkout"
