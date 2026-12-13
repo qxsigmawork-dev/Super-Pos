@@ -1,6 +1,7 @@
 
 import sys
 import json
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -8,7 +9,7 @@ from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QCheckBox, QGridLayout, QGroupBox,
     QMessageBox, QDialog, QDialogButtonBox, QTabWidget, QFormLayout,
-    QTextEdit, QSpinBox, QDoubleSpinBox, QFileDialog, QInputDialog
+    QTextEdit, QSpinBox, QDoubleSpinBox, QFileDialog, QInputDialog, QProgressBar
 )
 from PySide6.QtPrintSupport import QPrinterInfo
 from PySide6.QtCore import Qt, Signal, QSettings, QThread
@@ -28,6 +29,17 @@ from utils.delete_protection import (
     PIN_HASH_SETTING,
     hash_delete_pin,
 )
+from services.update_service import (
+    ChannelRelease,
+    ReleaseAsset,
+    UpdateError,
+    create_database_update_backup,
+    download_release_asset,
+    get_latest_release,
+    is_newer_version,
+    launch_windows_updater,
+    load_app_metadata,
+)
 
 try:
     from google import genai
@@ -37,6 +49,8 @@ except Exception:  # pragma: no cover - dependency may be absent
 
 _google_drive_workers = []
 _google_drive_workers_lock = threading.Lock()
+_update_workers = []
+_update_workers_lock = threading.Lock()
 
 
 def wait_for_google_drive_workers() -> None:
@@ -46,6 +60,125 @@ def wait_for_google_drive_workers() -> None:
     for worker in workers:
         if worker.isRunning() and not worker.wait(120000):
             print("Google Drive operation is still running; application shutdown will continue.")
+
+
+def wait_for_update_workers() -> None:
+    """Cancel and join update checks/downloads before Qt tears down worker threads."""
+    with _update_workers_lock:
+        workers = list(_update_workers)
+    for worker in workers:
+        if worker.isRunning():
+            worker.requestInterruption()
+            if not worker.wait(120000):
+                print("Update operation is still running; application shutdown will continue.")
+
+
+def _forget_update_worker(worker) -> None:
+    with _update_workers_lock:
+        if worker in _update_workers:
+            _update_workers.remove(worker)
+
+
+def _start_update_worker(worker) -> None:
+    with _update_workers_lock:
+        _update_workers.append(worker)
+    worker.finished.connect(lambda active_worker=worker: _forget_update_worker(active_worker))
+    worker.finished.connect(worker.deleteLater)
+    worker.start()
+
+
+class ReleaseCheckWorker(QThread):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, channel: str, parent=None):
+        super().__init__(parent)
+        self.channel = channel
+
+    def run(self) -> None:
+        try:
+            self.succeeded.emit(
+                get_latest_release(self.channel, self.isInterruptionRequested)
+            )
+        except UpdateError as error:
+            self.failed.emit(str(error))
+
+
+class ReleaseDownloadWorker(QThread):
+    progress = Signal(int, int)
+    downloaded = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        asset: ReleaseAsset,
+        destination: Path,
+        expected_version: str,
+        expected_channel: str,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.asset = asset
+        self.destination = destination
+        self.expected_version = expected_version
+        self.expected_channel = expected_channel
+
+    def run(self) -> None:
+        try:
+            downloaded = download_release_asset(
+                self.asset,
+                self.destination,
+                expected_version=self.expected_version,
+                expected_channel=self.expected_channel,
+                progress=lambda received, total: self.progress.emit(
+                    received, total or 0
+                ),
+                is_cancelled=self.isInterruptionRequested,
+            )
+            self.downloaded.emit(str(downloaded))
+        except UpdateError as error:
+            self.failed.emit(str(error))
+
+
+class UpdateInstallWorker(QThread):
+    status_changed = Signal(str)
+    started_updater = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        archive_path: Path,
+        expected_version: str,
+        expected_channel: str,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.archive_path = archive_path
+        self.expected_version = expected_version
+        self.expected_channel = expected_channel
+
+    def run(self) -> None:
+        try:
+            if self.isInterruptionRequested():
+                raise UpdateError("Update installation was cancelled.")
+            self.status_changed.emit("Creating a verified local database backup...")
+            backup = create_database_update_backup()
+            if self.isInterruptionRequested():
+                raise UpdateError(
+                    "Update installation was cancelled after the database backup."
+                )
+            self.status_changed.emit(
+                f"Database backup saved to {backup}. Starting Windows updater..."
+            )
+            launch_windows_updater(
+                self.archive_path,
+                backup,
+                self.expected_version,
+                self.expected_channel,
+            )
+            self.started_updater.emit(str(backup))
+        except UpdateError as error:
+            self.failed.emit(str(error))
 
 
 class GoogleDriveBackupWorker(QThread):
@@ -201,6 +334,7 @@ class SystemSettingsWindow(QWidget):
         self.tabs.addTab(self._create_ai_tab(), "AI Settings")
         self.tabs.addTab(self._create_additional_settings_tab(), "Additional Settings")
         self.tabs.addTab(self._create_recycle_bin_tab(), "Recycle Bin")
+        self.tabs.addTab(self._create_updates_tab(), "Updates")
         self.tabs.addTab(self._create_appearance_tab(), "Appearance")
         
         # Action buttons
@@ -799,6 +933,12 @@ class SystemSettingsWindow(QWidget):
             for worker in workers:
                 if worker.parent() is self:
                     worker.setParent(app)
+            with _update_workers_lock:
+                update_workers = list(_update_workers)
+            for worker in update_workers:
+                if worker.parent() is self:
+                    worker.requestInterruption()
+                    worker.setParent(app)
         if hasattr(self, "recycle_bin_widget"):
             self.recycle_bin_widget.close()
         if getattr(self, "_owns_recycle_bin_db", False):
@@ -952,6 +1092,272 @@ class SystemSettingsWindow(QWidget):
         delete_help.setWordWrap(True)
         delete_layout.addRow(delete_help)
         return group
+
+    def _create_updates_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(12, 12, 12, 12)
+
+        version_group = QGroupBox("Application Update Channel")
+        version_layout = QFormLayout(version_group)
+        try:
+            app_metadata = load_app_metadata()
+            self._current_app_version = app_metadata.version
+            self._update_channel = app_metadata.channel
+            version_text = self._current_app_version
+            if not getattr(sys, "frozen", False):
+                version_text += " (development build)"
+        except UpdateError as error:
+            self._current_app_version = None
+            self._update_channel = "main"
+            version_text = "Unavailable"
+            self._version_load_error = str(error)
+        else:
+            self._version_load_error = ""
+        self.app_version_label = QLabel(version_text)
+        self.update_channel_label = QLabel(self._update_channel)
+        self.latest_release_version_label = QLabel("Not checked")
+        self.latest_release_version_label.setTextFormat(Qt.TextFormat.PlainText)
+        version_layout.addRow("Current app version:", self.app_version_label)
+        version_layout.addRow("Update channel:", self.update_channel_label)
+        version_layout.addRow("Latest matching release:", self.latest_release_version_label)
+        layout.addWidget(version_group)
+
+        self.release_notes_edit = QTextEdit()
+        self.release_notes_edit.setReadOnly(True)
+        self.release_notes_edit.setPlaceholderText(
+            "Release notes from the latest matching channel release will appear here."
+        )
+        self.release_notes_edit.setMinimumHeight(190)
+        layout.addWidget(self.release_notes_edit, 1)
+
+        controls = QHBoxLayout()
+        self.check_updates_button = QPushButton("Check for Update")
+        self.check_updates_button.clicked.connect(self._check_for_updates)
+        self.install_update_button = QPushButton("Install Update")
+        self.install_update_button.setVisible(False)
+        self.install_update_button.clicked.connect(self._install_available_update)
+        controls.addWidget(self.check_updates_button)
+        controls.addWidget(self.install_update_button)
+        controls.addStretch()
+        layout.addLayout(controls)
+
+        self.update_progress_bar = QProgressBar()
+        self.update_progress_bar.setRange(0, 100)
+        self.update_progress_bar.setValue(0)
+        self.update_progress_bar.setVisible(False)
+        layout.addWidget(self.update_progress_bar)
+
+        initial_status = self._version_load_error or (
+            f"This build checks only published {self._update_channel}-v* releases from "
+            "qxsigmawork-dev/Super-Pos."
+        )
+        self.update_status_label = QLabel(initial_status)
+        self.update_status_label.setWordWrap(True)
+        self.update_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.update_status_label.setStyleSheet("color: #475569; font-weight: 600;")
+        layout.addWidget(self.update_status_label)
+
+        self._latest_channel_release: ChannelRelease | None = None
+        self._downloaded_update_archive: Path | None = None
+        return widget
+
+    def _check_for_updates(self):
+        self.check_updates_button.setEnabled(False)
+        self.install_update_button.setVisible(False)
+        self.latest_release_version_label.setText("Checking...")
+        self.release_notes_edit.clear()
+        self.update_progress_bar.setRange(0, 0)
+        self.update_progress_bar.setVisible(True)
+        self.update_status_label.setText(
+            f"Checking GitHub Releases for {self._update_channel}-v* tags only..."
+        )
+
+        worker = ReleaseCheckWorker(self._update_channel, self)
+        worker.succeeded.connect(self._handle_release_check)
+        worker.failed.connect(self._handle_release_check_error)
+        _start_update_worker(worker)
+
+    def _handle_release_check(self, release):
+        self.check_updates_button.setEnabled(True)
+        self.update_progress_bar.setVisible(False)
+        if release is None:
+            self._latest_channel_release = None
+            self.latest_release_version_label.setText("No matching release found")
+            self.release_notes_edit.setPlainText(
+                f"No published release with a valid {self._update_channel}-v* tag was found."
+            )
+            self.update_status_label.setText("No matching update is available.")
+            return
+
+        self._latest_channel_release = release
+        self.latest_release_version_label.setText(
+            f"{release.version} ({release.tag_name})"
+        )
+        self.release_notes_edit.setPlainText(
+            release.notes or "This release does not include release notes."
+        )
+        if self._current_app_version is None:
+            self.update_status_label.setText(
+                f"Found {release.tag_name}, but the installed app version is invalid: "
+                f"{self._version_load_error}"
+            )
+            return
+
+        try:
+            update_available = is_newer_version(
+                release.version,
+                self._current_app_version,
+            )
+        except UpdateError as error:
+            self.update_status_label.setText(str(error))
+            return
+        if not update_available:
+            self.install_update_button.setVisible(False)
+            self.update_status_label.setText(
+                "This installation is already at the latest matching version."
+            )
+            return
+
+        self.install_update_button.setVisible(True)
+        can_install = (
+            release.asset is not None
+            and os.name == "nt"
+            and getattr(sys, "frozen", False)
+        )
+        self.install_update_button.setEnabled(can_install)
+        if release.asset is None:
+            self.update_status_label.setText(
+                "A newer matching release exists, but it has no .zip release asset."
+            )
+        elif not can_install:
+            self.update_status_label.setText(
+                "A newer matching release is available. Install is enabled in the "
+                "packaged Windows application."
+            )
+        else:
+            self.update_status_label.setText(
+                "A newer matching release is available. Choose Install Update to "
+                "download it, back up the database, and apply it."
+            )
+
+    def _handle_release_check_error(self, message: str):
+        self.check_updates_button.setEnabled(True)
+        self.update_progress_bar.setVisible(False)
+        self.latest_release_version_label.setText("Check failed")
+        self.update_status_label.setText(message)
+
+    def _install_available_update(self):
+        release = self._latest_channel_release
+        if release is None or release.asset is None:
+            self.update_status_label.setText("No installable matching release is selected.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Install Application Update",
+            f"Download and install this {self._update_channel} update? A verified local database "
+            "backup will be created before application files are replaced.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        local_app_data = Path(
+            os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+        )
+        download_directory = local_app_data / "SuperPOS" / "updates"
+        archive_path = download_directory / (
+            f"SuperPOS_{self._update_channel}_v{release.version}.zip"
+        )
+        try:
+            download_directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            self.update_status_label.setText(
+                f"Could not create the update download folder: {error}"
+            )
+            return
+
+        self._downloaded_update_archive = None
+        self.install_update_button.setEnabled(False)
+        self.check_updates_button.setEnabled(False)
+        self.update_progress_bar.setRange(0, 0)
+        self.update_progress_bar.setVisible(True)
+        self.update_status_label.setText(
+            f"Downloading {release.asset.name} from {release.tag_name}..."
+        )
+        worker = ReleaseDownloadWorker(
+            release.asset,
+            archive_path,
+            release.version,
+            self._update_channel,
+            self,
+        )
+        worker.progress.connect(self._handle_update_download_progress)
+        worker.downloaded.connect(self._handle_update_downloaded)
+        worker.failed.connect(self._handle_update_download_error)
+        _start_update_worker(worker)
+
+    def _handle_update_download_progress(self, received: int, total: int):
+        if total <= 0:
+            self.update_progress_bar.setRange(0, 0)
+            self.update_status_label.setText(
+                f"Downloaded {received / (1024 * 1024):.1f} MB..."
+            )
+            return
+        percent = min(100, int(received * 100 / total))
+        self.update_progress_bar.setRange(0, 100)
+        self.update_progress_bar.setValue(percent)
+        self.update_status_label.setText(
+            f"Downloading update: {percent}% "
+            f"({received / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB)"
+        )
+
+    def _handle_update_downloaded(self, archive_name: str):
+        self._downloaded_update_archive = Path(archive_name)
+        self.update_progress_bar.setRange(0, 100)
+        self.update_progress_bar.setValue(100)
+        self.update_status_label.setText(
+            "Download complete. Creating and verifying the local database backup..."
+        )
+        release = self._latest_channel_release
+        if release is None:
+            self._handle_update_install_error(
+                "The selected channel release is no longer available."
+            )
+            return
+        worker = UpdateInstallWorker(
+            self._downloaded_update_archive,
+            release.version,
+            self._update_channel,
+            self,
+        )
+        worker.status_changed.connect(self.update_status_label.setText)
+        worker.started_updater.connect(self._handle_updater_started)
+        worker.failed.connect(self._handle_update_install_error)
+        _start_update_worker(worker)
+
+    def _handle_update_download_error(self, message: str):
+        self.update_progress_bar.setVisible(False)
+        self.check_updates_button.setEnabled(True)
+        self.install_update_button.setEnabled(True)
+        self.update_status_label.setText(message)
+
+    def _handle_updater_started(self, backup_path: str):
+        self.update_status_label.setText(
+            f"Update helper started. Database backup: {backup_path}. "
+            "SuperPOS will close and relaunch after installation."
+        )
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def _handle_update_install_error(self, message: str):
+        self.update_progress_bar.setVisible(False)
+        self.check_updates_button.setEnabled(True)
+        self.install_update_button.setEnabled(True)
+        self.update_status_label.setText(message)
+        QMessageBox.critical(self, "Update Failed", message)
 
     def _open_thermal_designer(self):
         """Open the live thermal receipt designer from the printer settings section."""
