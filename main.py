@@ -18,7 +18,10 @@ from views.login_window import LoginWindow
 from views.main_window import MainWindow
 from views.activation_window import ActivationWindow, is_activated
 from views.setup_admin_window import SetupAdminWindow, has_registered_users
-from views.system_settings_window import wait_for_google_drive_workers
+from views.system_settings_window import (
+    wait_for_google_drive_workers,
+    wait_for_update_workers,
+)
 from views.database_hub_widget import wait_for_database_drive_workers
 from utils.auto_select_inputs import install_numeric_input_auto_select
 from utils.theme_manager import ThemeManager
@@ -410,6 +413,7 @@ def main():
 
     app = QApplication(sys.argv)
     app.aboutToQuit.connect(wait_for_google_drive_workers)
+    app.aboutToQuit.connect(wait_for_update_workers)
     app.aboutToQuit.connect(wait_for_database_drive_workers)
     app.aboutToQuit.connect(lambda: backup_on_app_exit(DB_PATH))
     app.aboutToQuit.connect(stop_whatsapp_bridge)
