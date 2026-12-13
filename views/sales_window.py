@@ -52,6 +52,7 @@ from utils.quantity_units import (
     UNIT_LABELS,
     ensure_garment_unit_schema,
     format_quantity,
+    format_item_quantities,
     format_quantity_number,
     is_valid_quantity,
     normalize_unit,
@@ -60,6 +61,8 @@ from services.whatsapp_service import MessageQueueManager, format_pakistan_phone
 from services.voice_service import VoiceCommandThread
 from sound_service import play_sale_complete_sound
 from database.db_manager import DatabaseManager, get_shop_metadata
+from services.recycle_bin import soft_delete
+from utils.delete_protection import require_delete_pin
 from services.calculator import calculate_cart_payload
 
 
@@ -391,18 +394,26 @@ class SalesWindow(QWidget):
         value = self.db.get_setting(key, "false")
         return str(value).strip().casefold() in {"1", "true", "yes", "on"}
 
+    def set_voice_item_add_enabled(self, enabled: bool) -> None:
+        """Apply the AI Voice preference to the current counter widgets."""
+        self.voice_item_add_enabled = bool(enabled)
+        if hasattr(self, "btn_voice_order"):
+            self.btn_voice_order.setVisible(self.voice_item_add_enabled)
+        if hasattr(self, "voice_status_label"):
+            self.voice_status_label.setVisible(self.voice_item_add_enabled)
+        if hasattr(self, "voice_action"):
+            self.voice_action.setEnabled(self.voice_item_add_enabled)
+
     def refresh_runtime_settings(self) -> None:
         """Apply operational preferences changed while this counter is open."""
-        self.voice_item_add_enabled = self._setting_enabled("enable_voice_item_add")
+        self.set_voice_item_add_enabled(
+            self._setting_enabled("enable_voice_item_add")
+        )
         self.send_bill_message_on_checkout = self._setting_enabled(
             "send_bill_message_on_checkout"
         )
         mode = self.db.get_setting("default_billing_mode", "Retail").strip().title()
         self.default_billing_mode = mode if mode in {"Retail", "Wholesale"} else "Retail"
-        if hasattr(self, "btn_voice_order"):
-            self.btn_voice_order.setVisible(self.voice_item_add_enabled)
-            self.voice_status_label.setVisible(self.voice_item_add_enabled)
-            self.voice_action.setEnabled(self.voice_item_add_enabled)
         if hasattr(self, "cart") and self.cart.rowCount() == 0:
             self.wholesale_radio.setChecked(self.default_billing_mode == "Wholesale")
             self.retail_radio.setChecked(self.default_billing_mode != "Wholesale")
@@ -866,6 +877,7 @@ class SalesWindow(QWidget):
         self.voice_action = self._create_shortcut_sequence("F5", self.toggle_voice_listening)
         self.voice_action.setEnabled(self.voice_item_add_enabled)
         self.addAction(self.voice_action)
+        self.set_voice_item_add_enabled(self.voice_item_add_enabled)
         self.shortcut_print_a5 = QShortcut(QKeySequence("Ctrl+P"), self)
         self.shortcut_print_a5.activated.connect(self._checkout_a5)
         self.shortcut_search_by_name = QShortcut(QKeySequence("Ctrl+S"), self)
@@ -2141,7 +2153,11 @@ class SalesWindow(QWidget):
                 
                 if khata:
                     debit_amount, credit_amount = self.build_customer_ledger_entry(net, paid_amount)
-                    description = f"Bill #{invoice} (Total: {net:,.2f}, Paid: {paid_amount:,.2f})"
+                    item_details = format_item_quantities(items)
+                    description = (
+                        f"Bill #{invoice} (Total: {net:,.2f}, Paid: {paid_amount:,.2f})"
+                        + (f"; Items: {item_details}" if item_details else "")
+                    )
                     self.connection.execute(
                         "INSERT INTO customer_ledger(customer_id,transaction_date,invoice_no,debit,credit,note,description) VALUES(?,?,?,?,?,?,?)",
                         (customer_id, timestamp, invoice, debit_amount, credit_amount, description, description),
@@ -2623,11 +2639,23 @@ class HeldBillsDialog(QDialog):
         
         if reply == QMessageBox.StandardButton.Yes:
             try:
-                self.connection.execute("DELETE FROM held_sales WHERE id = ?", (bill_id,))
-                self.connection.commit()
+                if not require_delete_pin(self, self.db_manager):
+                    return
+                bill = self.connection.execute(
+                    "SELECT customer_name FROM held_sales WHERE id = ?", (bill_id,)
+                ).fetchone()
+                if bill is None:
+                    raise LookupError("Held bill no longer exists.")
+                soft_delete(
+                    self.connection,
+                    entity_type="Held sale",
+                    table="held_sales",
+                    record_id=bill_id,
+                    summary=str(bill["customer_name"] or f"Held sale #{bill_id}"),
+                )
                 self.table.removeRow(row)
-                QMessageBox.information(self, "Deleted", "Held bill has been deleted.")
-            except Exception as e:
+                QMessageBox.information(self, "Moved to Recycle Bin", "Held bill moved to the 30-day Recycle Bin.")
+            except (sqlite3.Error, LookupError, ValueError) as e:
                 QMessageBox.critical(self, "Error", f"Failed to delete bill: {e}")
     
     def get_resumed_data(self):

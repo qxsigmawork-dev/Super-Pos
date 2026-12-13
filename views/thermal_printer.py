@@ -15,7 +15,11 @@ from utils.db_path_resolver import get_resource_path
 from utils.payment_breakdown import resolve_payment_breakdown
 from services.print_service import print_thermal_receipt as _print_html_to_windows_spooler
 from database.db_manager import get_shop_metadata
-from utils.quantity_units import format_quantity, normalize_unit
+from utils.quantity_units import (
+    format_quantity,
+    format_quantity_totals,
+    normalize_unit,
+)
 
 from PySide6.QtPrintSupport import QPrinterInfo
 
@@ -254,15 +258,7 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
     
     # Calculate total items count and total quantity
     total_items = len(items) if items else 0
-    quantity_totals: dict[str, float] = {}
-    for item in items:
-        unit = normalize_unit(item.get("unit"))
-        quantity_totals[unit] = quantity_totals.get(unit, 0.0) + _safe_float(
-            item.get("qty", item.get("quantity", 1))
-        )
-    quantity_summary = ", ".join(
-        format_quantity(quantity, unit) for unit, quantity in sorted(quantity_totals.items())
-    ) or "0 pcs"
+    quantity_summary = format_quantity_totals(items)
     
     # Build conditional discount row
     discount_row = ""
@@ -467,7 +463,7 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
             <tr>
                 <th style="width: 45%; text-align:left;">ITEM</th>
                 <th style="width: 12%; text-align:center;">QTY / UNIT</th>
-                <th style="width: 21%; text-align:right;">RATE</th>
+                <th style="width: 21%; text-align:right;">UNIT RATE</th>
                 <th style="width: 22%; text-align:right;">TOTAL</th>
             </tr>
         </thead>
@@ -478,7 +474,7 @@ def generate_thermal_receipt_html(sale_data: dict[str, Any]) -> str:
 
     <table class="totals" cellspacing="0" cellpadding="0">
         <tr class="summary-row">
-            <td colspan="2" style="text-align:left;">TOTAL ITEMS: {total_items} | QTY: {html.escape(quantity_summary)}</td>
+            <td colspan="2" style="text-align:left;">TOTAL ITEMS: {total_items} | TOTAL QUANTITIES: {html.escape(quantity_summary)}</td>
         </tr>
         <tr class="summary-row">
             <td style="text-align:left;">GROSS TOTAL</td>

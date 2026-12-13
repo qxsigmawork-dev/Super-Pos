@@ -14,6 +14,8 @@ from utils.module_permissions import (
     permissions_from_json,
     serialize_permissions,
 )
+from services.recycle_bin import ensure_recycle_bin_schema, soft_delete
+from utils.delete_protection import PIN_ENABLED_SETTING, PIN_HASH_SETTING, verify_pin_hash
 
 
 VALID_ROLES = frozenset({"Admin", "Cashier", "Salesman"})
@@ -316,8 +318,29 @@ class UserService:
         self,
         actor_user_id: int | str | None,
         target_user_id: int,
+        *,
+        delete_pin: str | None = None,
     ) -> str:
+        with sqlite3.connect(self.database_path, timeout=15) as schema_connection:
+            ensure_recycle_bin_schema(schema_connection)
         with self._admin_connection(actor_user_id) as connection:
+            settings_table = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_settings'"
+            ).fetchone()
+            if settings_table:
+                enabled = connection.execute(
+                    "SELECT value FROM app_settings WHERE key = ?",
+                    (PIN_ENABLED_SETTING,),
+                ).fetchone()
+                if enabled and str(enabled[0] or "").lower() == "true":
+                    saved_hash = connection.execute(
+                        "SELECT value FROM app_settings WHERE key = ?",
+                        (PIN_HASH_SETTING,),
+                    ).fetchone()
+                    if not delete_pin or not saved_hash or not verify_pin_hash(
+                        delete_pin, str(saved_hash[0] or "")
+                    ):
+                        raise PermissionError("A valid Delete PIN is required.")
             if int(actor_user_id) == int(target_user_id):
                 raise PermissionError("An Admin cannot delete their own account.")
             row = connection.execute(
@@ -330,9 +353,12 @@ class UserService:
                 raise PermissionError("The built-in admin account cannot be deleted.")
             if row["role"] == "Admin" and row["account_status"] == "Active":
                 self._require_another_active_admin(connection, int(target_user_id))
-            connection.execute(
-                "DELETE FROM users WHERE user_id = ?",
-                (int(target_user_id),),
+            soft_delete(
+                connection,
+                entity_type="User account",
+                table="users",
+                record_id=int(target_user_id),
+                summary=str(row["username"]),
             )
             return str(row["username"])
 

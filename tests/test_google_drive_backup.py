@@ -561,6 +561,7 @@ def test_settings_exposes_drive_actions_and_persists_exit_backup_toggle(
 
     app = QApplication.instance() or QApplication([])
     store = SettingsStore()
+    store.connection = sqlite3.connect(":memory:")
     monkeypatch.setattr(
         google_drive_backup,
         "get_google_drive_token_path",
@@ -568,6 +569,15 @@ def test_settings_exposes_drive_actions_and_persists_exit_backup_toggle(
     )
     window = SystemSettingsWindow(db_manager=store)
     try:
+        recycle_tab_index = next(
+            index
+            for index in range(window.tabs.count())
+            if window.tabs.tabText(index) == "Recycle Bin"
+        )
+        recycle_tab = window.tabs.widget(recycle_tab_index)
+        assert window.recycle_bin_widget.parentWidget() is recycle_tab
+        assert window.delete_pin_enabled_check.parentWidget().parentWidget() is recycle_tab
+        assert window.recycle_bin_widget.table.columnWidth(4) >= 150
         assert window.google_drive_connect_button.text() == "Connect Google Drive"
         assert window.google_drive_backup_button.text() == "Backup Now"
         assert window.google_drive_restore_button.text() == "Restore Backup"
@@ -578,6 +588,7 @@ def test_settings_exposes_drive_actions_and_persists_exit_backup_toggle(
     finally:
         window.close()
         app.processEvents()
+        store.connection.close()
 
 
 def test_enabled_exit_backup_runs_and_persists_its_status(monkeypatch, tmp_path):

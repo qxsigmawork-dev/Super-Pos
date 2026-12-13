@@ -21,6 +21,8 @@ from utils.quantity_units import (
     format_quantity,
     normalize_unit,
 )
+from services.recycle_bin import soft_delete
+from utils.delete_protection import require_delete_pin
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
@@ -999,14 +1001,28 @@ class InventoryWindow(QWidget):
         if product_id is None:
             QMessageBox.warning(self, "No Product Selected", "Select an inventory item before deleting it.")
             return
-        if QMessageBox.question(self, "Delete Item", "Are you sure you want to permanently delete the selected item?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        product = self.connection.execute(
+            "SELECT name FROM products WHERE id = ?", (product_id,)
+        ).fetchone()
+        if product is None:
+            QMessageBox.warning(self, "Product Not Found", "The selected inventory item no longer exists.")
+            return
+        if QMessageBox.question(self, "Move to Recycle Bin", "Move the selected item to the 30-day Recycle Bin?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        if not require_delete_pin(self, self.db_manager):
             return
         try:
             with self.connection:
-                self.connection.execute("DELETE FROM products WHERE id=?", (product_id,))
+                soft_delete(
+                    self.connection,
+                    entity_type="Product",
+                    table="products",
+                    record_id=product_id,
+                    summary=str(product["name"]),
+                )
             if hasattr(self, "db_manager"):
                 self.db_manager.invalidate_catalog_cache()
-        except sqlite3.Error as error:
+        except (sqlite3.Error, ValueError, LookupError) as error:
             QMessageBox.critical(self, "Delete Error", f"Could not delete item.\n{error}")
             return
         self.clear_product_form()

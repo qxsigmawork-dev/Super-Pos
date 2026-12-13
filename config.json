@@ -25,7 +25,7 @@
     "gemini_active_model": "gemini-3.7-flash",
     "enable_voice_item_add": true,
     "default_billing_mode": "Retail",
-    "send_bill_message_on_checkout": true,
+    "send_bill_message_on_checkout": false,
     "auto_khata_reminder_enabled": false,
     "default_khata_reminder_days": 7,
     "khata_reminder_template": "Assalam-o-Alaikum {customer_name}, aap ka {balance} Rs khata balance baqi hai. Baraye meharbani jald adaigi kar dein. Shukriya - {shop_name}"

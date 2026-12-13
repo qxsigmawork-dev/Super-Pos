@@ -15,6 +15,9 @@ from db_helper import DB_PATH
 from utils.auto_select_inputs import enable_auto_select, install_numeric_input_auto_select
 from utils.db_path_resolver import get_resource_path
 from database.db_manager import get_shop_metadata
+from database.db_manager import DatabaseManager
+from services.recycle_bin import soft_delete
+from utils.delete_protection import require_delete_pin
 
 class ExpenseWindow(QWidget):
     """
@@ -503,7 +506,7 @@ class ExpenseWindow(QWidget):
         desc = self.expense_table.item(row, 3).text()
         
         reply = QMessageBox.question(self, 'Confirm Deletion',
-            f"""Are you sure you want to delete the expense?
+            f"""Move this expense to the 30-day Recycle Bin?
 
 '{desc}'""",
             QMessageBox.Yes | QMessageBox.No,
@@ -512,12 +515,18 @@ class ExpenseWindow(QWidget):
         if reply == QMessageBox.Yes:
             try:
                 with sqlite3.connect(self.db_path) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
-                    conn.commit()
-                self._show_message("Success", "Expense deleted successfully.", "information")
+                    if not require_delete_pin(self, DatabaseManager(connection=conn)):
+                        return
+                    soft_delete(
+                        conn,
+                        entity_type="Expense",
+                        table="expenses",
+                        record_id=expense_id,
+                        summary=desc,
+                    )
+                self._show_message("Success", "Expense moved to the Recycle Bin.", "information")
                 self._filter_custom() # Refresh view
-            except sqlite3.Error as e:
+            except (sqlite3.Error, ValueError, LookupError) as e:
                 self._show_message("Database Error", f"Failed to delete expense: {e}", "critical")
 
     def _reset_form(self):

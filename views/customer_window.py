@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import html
 import webbrowser
 import urllib.parse
 from datetime import datetime
@@ -13,6 +14,7 @@ from PySide6.QtCore import QMarginsF, Qt, QUrl, Slot
 from db_helper import DB_PATH
 from utils.db_path_resolver import get_resource_path
 from utils.whatsapp_bridge_client import whatsapp_bridge_url
+from utils.quantity_units import ensure_garment_unit_schema, format_item_quantities
 
 try:
     # SuperPOS uses PySide6.  Do not create a PyQt6 widget here: passing a
@@ -41,6 +43,9 @@ from utils.pdf_utils import export_html_to_pdf
 from database.db_manager import get_shop_metadata
 from views.messaging_widget import ApiRequestThread
 from utils.khata_reminders import ensure_khata_reminder_schema
+from services.recycle_bin import soft_delete
+from utils.delete_protection import require_delete_pin
+from database.db_manager import DatabaseManager
 
 
 class CustomerEditDialog(QDialog):
@@ -145,6 +150,7 @@ class CustomerWindow(QWidget):
         if "current_balance" not in columns: self.connection.execute("ALTER TABLE customers ADD COLUMN current_balance REAL NOT NULL DEFAULT 0")
         ledger_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(customer_ledger)")}
         if "description" not in ledger_columns: self.connection.execute("ALTER TABLE customer_ledger ADD COLUMN description TEXT")
+        ensure_garment_unit_schema(self.connection)
         ensure_khata_reminder_schema(self.connection)
         self._assign_missing_prefixes()
         self.connection.commit()
@@ -229,15 +235,16 @@ class CustomerWindow(QWidget):
         detail_layout.addWidget(self.customer_name_label); detail_layout.addWidget(self.customer_summary_label)
         ledger_actions.addWidget(self.previous_credit_button); ledger_actions.addWidget(self.receive_payment_button); ledger_actions.addWidget(self.manual_entry_button); ledger_actions.addWidget(self.send_reminder_button); detail_layout.addLayout(ledger_actions)
         detail_layout.addWidget(QLabel("TRANSACTION HISTORY"))
-        self.ledger_table = QTableWidget(0, 6); self.ledger_table.setHorizontalHeaderLabels(("Date", "Invoice #", "Total Bill", "Paid Cash", "Remaining Added to Khata", "Running Balance")); self.ledger_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.ledger_table.setShowGrid(True)
+        self.ledger_table = QTableWidget(0, 7); self.ledger_table.setHorizontalHeaderLabels(("Date", "Invoice #", "Items / Quantities", "Total Bill", "Paid Cash", "Remaining Added to Khata", "Running Balance")); self.ledger_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.ledger_table.setShowGrid(True)
         ledger_header = self.ledger_table.horizontalHeader()
         ledger_header.setMinimumSectionSize(95)
         ledger_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         ledger_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         ledger_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        ledger_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        ledger_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         ledger_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        ledger_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        ledger_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        ledger_header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         # Allow actions on the ledger table (right-click) such as deleting a transaction
         self.ledger_table.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
         delete_txn_action = QAction("Delete Transaction", self)
@@ -420,6 +427,29 @@ class CustomerWindow(QWidget):
                     return float(value)
         return 0.0
 
+    def _ledger_item_details(self, entry: sqlite3.Row) -> str:
+        note = str(entry["note"] or "")
+        description = str(entry["description"] or "")
+        if "return" in note.casefold() or "returned:" in description.casefold():
+            return description or note
+
+        invoice_no = entry["invoice_no"]
+        if invoice_no:
+            item_rows = self.connection.execute(
+                """
+                SELECT si.item_name, si.quantity, si.unit
+                FROM sales s
+                JOIN sale_items si ON si.sale_id = s.id
+                WHERE s.invoice_no = ?
+                ORDER BY si.id
+                """,
+                (invoice_no,),
+            ).fetchall()
+            details = format_item_quantities(item_rows)
+            if details:
+                return details
+        return description or note or "—"
+
     def load_selected_customer(self) -> None:
         selected_indexes = self.customer_table.selectionModel().selectedRows()
         if not selected_indexes:
@@ -467,6 +497,7 @@ class CustomerWindow(QWidget):
             values = (
                 entry["transaction_date"],
                 entry["invoice_no"] or (entry["description"] or entry["note"] or "Payment"),
+                self._ledger_item_details(entry),
                 f"Rs {total_bill:,.2f}",
                 f"Rs {paid_cash:,.2f}",
                 f"Rs {remaining_added:,.2f}",
@@ -478,14 +509,16 @@ class CustomerWindow(QWidget):
                     item.setData(Qt.ItemDataRole.UserRole, entry["id"])
                 if column == 1 and str(entry["invoice_no"] or "").startswith("M-"):
                     item.setToolTip(str(entry["description"] or entry["note"] or "Manual ledger entry"))
-                if column == 2:
-                    item.setData(Qt.ItemDataRole.UserRole, total_bill)
                 if column == 3:
-                    item.setData(Qt.ItemDataRole.UserRole, paid_cash)
+                    item.setData(Qt.ItemDataRole.UserRole, total_bill)
                 if column == 4:
+                    item.setData(Qt.ItemDataRole.UserRole, paid_cash)
+                if column == 5:
                     item.setData(Qt.ItemDataRole.UserRole, remaining_added)
-                if column > 1:
+                if column > 2:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if column == 2:
+                    item.setToolTip(item.text())
                 self.ledger_table.setItem(row, column, item)
         self.customer_summary_label.setText(f"Prefix Code: {customer['prefix_code']}\nCurrent Credit Balance: Rs {balance:,.2f}")
 
@@ -596,19 +629,27 @@ class CustomerWindow(QWidget):
             return
 
         customer_name = self.customer_name_label.text()
-        reply = QMessageBox.question(self, "Confirm Deletion", f"Are you sure you want to delete the customer '{customer_name}'? This action cannot be undone.", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        reply = QMessageBox.question(self, "Move to Recycle Bin", f"Move customer '{customer_name}' to the 30-day Recycle Bin?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
 
         if reply == QMessageBox.StandardButton.Yes:
+            if not require_delete_pin(self, DatabaseManager(connection=self.connection)):
+                return
             try:
                 with self.connection:
-                    # Foreign key with ON DELETE CASCADE should handle ledger entries
-                    self.connection.execute("DELETE FROM customers WHERE id = ?", (self.selected_customer_id,))
+                    soft_delete(
+                        self.connection,
+                        entity_type="Customer",
+                        table="customers",
+                        record_id=self.selected_customer_id,
+                        summary=customer_name,
+                        child_tables=(("customer_ledger", "customer_id"),),
+                    )
                 
                 self.selected_customer_id = None
                 self.load_customers()
                 self.load_selected_customer() # Resets the detail view
-                QMessageBox.information(self, "Success", f"Customer '{customer_name}' has been deleted.")
-            except sqlite3.Error as e:
+                QMessageBox.information(self, "Moved to Recycle Bin", f"Customer '{customer_name}' moved to the 30-day Recycle Bin.")
+            except (sqlite3.Error, ValueError, LookupError) as e:
                 QMessageBox.critical(self, "Deletion Failed", f"Could not delete the customer.\n{e}")
 
     def receive_payment(self) -> None:
@@ -735,11 +776,19 @@ class CustomerWindow(QWidget):
 
         if reply != QMessageBox.StandardButton.Yes:
             return
+        if not require_delete_pin(self, DatabaseManager(connection=self.connection)):
+            return
 
         try:
             # Perform deletion and optional balance adjustment inside a transaction
             with self.connection:
-                cur = self.connection.execute("DELETE FROM customer_ledger WHERE id = ?", (txn_id,))
+                soft_delete(
+                    self.connection,
+                    entity_type="Customer ledger entry",
+                    table="customer_ledger",
+                    record_id=int(txn_id),
+                    summary=f"Customer #{self.selected_customer_id}: {debit:,.2f} debit / {credit:,.2f} credit",
+                )
                 # If the customers table has a `current_balance` column, adjust it
                 cols = {row["name"] for row in self.connection.execute("PRAGMA table_info(customers)")}
                 if "current_balance" in cols:
@@ -749,10 +798,10 @@ class CustomerWindow(QWidget):
                         (net_effect, self.selected_customer_id),
                     )
 
-            QMessageBox.information(self, "Deleted", "Transaction successfully deleted.")
+            QMessageBox.information(self, "Moved to Recycle Bin", "Transaction moved to the 30-day Recycle Bin.")
             # Refresh the ledger view for the active customer
             self.load_selected_customer()
-        except sqlite3.Error as e:
+        except (sqlite3.Error, ValueError, LookupError) as e:
             QMessageBox.critical(self, "Database Error", f"Could not delete transaction: {e}")
 
     def add_previous_credit(self) -> None:
@@ -805,7 +854,13 @@ class CustomerWindow(QWidget):
         balance = 0.0; rows_html = ""
         for entry in ledger_rows:
             debit, credit = float(entry["debit"]), float(entry["credit"]); balance += debit - credit
-            rows_html += f"<tr><td>{entry['transaction_date'][:19]}</td><td>{entry['invoice_no'] or 'Cash Payment'}</td><td>Rs {debit:,.2f}</td><td>Rs {credit:,.2f}</td><td>Rs {balance:,.2f}</td></tr>"
+            item_details = html.escape(self._ledger_item_details(entry))
+            rows_html += (
+                f"<tr><td>{html.escape(str(entry['transaction_date'] or '')[:19])}</td>"
+                f"<td>{html.escape(str(entry['invoice_no'] or 'Cash Payment'))}</td>"
+                f"<td>{item_details}</td><td>Rs {debit:,.2f}</td>"
+                f"<td>Rs {credit:,.2f}</td><td>Rs {balance:,.2f}</td></tr>"
+            )
         shop_metadata = get_shop_metadata()
         shop_name = str(shop_metadata.get('shop_name') or 'Business Name')
         shop_subtitle = " | ".join(
@@ -814,7 +869,7 @@ class CustomerWindow(QWidget):
                 str(shop_metadata.get("shop_address") or "").strip(),
             ) if value
         )
-        html = f"""
+        statement_html = f"""
             <html><body>
             <h1 style='text-align:center;margin-bottom:4px'>{shop_name}</h1>
             <p class='muted' style='text-align:center;margin:0 0 10px 0'>{shop_subtitle}</p>
@@ -825,13 +880,13 @@ class CustomerWindow(QWidget):
                 </table>
             </div>
             <div class='summary'>Current Outstanding Balance: Rs. {balance:,.2f}</div>
-            <table style='margin-top:10px'><thead><tr><th>Date</th><th>Invoice / Ref ID</th><th>Debit / Borrowed</th><th>Credit / Paid</th><th>Running Balance</th></tr></thead><tbody>{rows_html or '<tr><td colspan="5" style="text-align:center">No transactions available.</td></tr>'}</tbody></table>
+            <table style='margin-top:10px'><thead><tr><th>Date</th><th>Invoice / Ref ID</th><th>Items / Quantities</th><th>Debit / Borrowed</th><th>Credit / Paid</th><th>Running Balance</th></tr></thead><tbody>{rows_html or '<tr><td colspan="6" style="text-align:center">No transactions available.</td></tr>'}</tbody></table>
             <div class='footer'>Thank you for your business.</div>
             </body></html>
         """
         try:
             export_html_to_pdf(
-                html,
+                statement_html,
                 file_path,
                 title=f"Khata Statement - {customer['name']}",
                 page_size="a5",

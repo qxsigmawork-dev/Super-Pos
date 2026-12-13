@@ -5,7 +5,11 @@ import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from utils.quantity_units import format_quantity, normalize_unit
+from utils.quantity_units import (
+    format_quantity,
+    format_quantity_totals,
+    normalize_unit,
+)
 
 from utils.db_path_resolver import get_resource_path
 from utils.payment_breakdown import resolve_payment_breakdown
@@ -281,7 +285,7 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
             f'<td width="6%" style="border:{BORDER}; padding:6px; text-align:center;">No</td>'
             f'<td width="40%" style="border:{BORDER}; padding:6px; text-align:left;">Item Description</td>'
             f'<td width="9%" style="border:{BORDER}; padding:6px; text-align:center;">Qty / Unit</td>'
-            f'<td width="15%" style="border:{BORDER}; padding:6px; text-align:right;">Price</td>'
+            f'<td width="15%" style="border:{BORDER}; padding:6px; text-align:right;">Unit Rate</td>'
             f'<td width="13%" style="border:{BORDER}; padding:6px; text-align:right;">Disc (%)</td>'
             f'<td width="17%" style="border:{BORDER}; padding:6px; text-align:right;">Total</td>'
         )
@@ -290,7 +294,7 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
             f'<td width="7%" style="border:{BORDER}; padding:6px; text-align:center;">No</td>'
             f'<td width="50%" style="border:{BORDER}; padding:6px; text-align:left;">Item Description</td>'
             f'<td width="10%" style="border:{BORDER}; padding:6px; text-align:center;">Qty / Unit</td>'
-            f'<td width="16.5%" style="border:{BORDER}; padding:6px; text-align:right;">Price</td>'
+            f'<td width="16.5%" style="border:{BORDER}; padding:6px; text-align:right;">Unit Rate</td>'
             f'<td width="16.5%" style="border:{BORDER}; padding:6px; text-align:right;">Total</td>'
         )
 
@@ -383,6 +387,10 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
     label_cell_style = f"background-color:{ACCENT_COLOR}; color:#ffffff; font-weight:bold; padding:6px; border:{BORDER}; text-align:right;"
     amount_cell_style = f"padding:6px; border:{BORDER}; text-align:right; font-weight:bold;"
     spacer_cell_style = "border:none !important; background:transparent;"
+    quantity_summary_row = (
+        f'<tr><td colspan="{grid_columns}" style="{cell_style} font-weight:bold;">'
+        f'TOTAL QUANTITIES: {html.escape(format_quantity_totals(items))}</td></tr>'
+    )
     totals_rows_html = (
         f'<tr><td colspan="{blank_colspan}" style="{spacer_cell_style}"></td>'
         f'<td style="{label_cell_style}">TOTAL</td>'
@@ -457,6 +465,7 @@ def print_a5_invoice(invoice_data: dict[str, Any], printer_name: str = "") -> tu
             </thead>
             <tbody>
                 {rows_html}
+                {quantity_summary_row}
                 {totals_rows_html}
             </tbody>
         </table>

@@ -12,7 +12,10 @@ from utils.db_path_resolver import get_resource_path
 from utils.payment_breakdown import resolve_payment_breakdown
 from utils.quantity_units import (
     ensure_garment_unit_schema,
+    format_item_quantities,
+    format_quantity,
     format_quantity_number,
+    format_quantity_totals,
     is_valid_quantity,
     normalize_unit,
 )
@@ -138,6 +141,10 @@ class ReturnsHistoryWindow(QWidget):
                 background-color: #F1F5F9;
             }}
             QTableWidget::item:selected {{ background-color: #DBEAFE; color: #1E293B; }}
+            QTabBar::tab {{
+                min-width: 150px;
+                padding: 8px 12px;
+            }}
             QHeaderView::section {{
                 background-color: #1E3A8A;
                 color: #FFFFFF;
@@ -161,6 +168,8 @@ class ReturnsHistoryWindow(QWidget):
         root_layout.setContentsMargins(12, 12, 12, 12)
 
         tabs = QTabWidget()
+        tabs.setUsesScrollButtons(True)
+        tabs.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
         tabs.currentChanged.connect(self._on_history_tab_changed)
 
         # --- Tab 1: History & Insights ---
@@ -239,6 +248,7 @@ class ReturnsHistoryWindow(QWidget):
         self.return_items_table.setColumnCount(len(return_columns)); self.return_items_table.setHorizontalHeaderLabels(return_columns)
         self.return_items_table.setShowGrid(True)
         self.return_items_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.return_quantity_summary_label = QLabel("Invoice quantities: —")
 
         bottom_panel = QHBoxLayout()
         self.total_return_label = QLabel("Total Return Amount: Rs. 0.00")
@@ -246,7 +256,10 @@ class ReturnsHistoryWindow(QWidget):
         process_button = QPushButton("Process Return & Refund"); process_button.clicked.connect(self.process_return)
         bottom_panel.addWidget(self.total_return_label); bottom_panel.addStretch(); bottom_panel.addWidget(process_button)
 
-        tab2_layout.addLayout(return_search_layout); tab2_layout.addWidget(self.return_items_table, 1); tab2_layout.addLayout(bottom_panel)
+        tab2_layout.addLayout(return_search_layout)
+        tab2_layout.addWidget(self.return_quantity_summary_label)
+        tab2_layout.addWidget(self.return_items_table, 1)
+        tab2_layout.addLayout(bottom_panel)
 
         tab3 = QWidget(); tab3_layout = QVBoxLayout(tab3); tab3_layout.setContentsMargins(0, 0, 0, 0)
         self.recent_sales_table = QTableWidget(0, 7)
@@ -436,6 +449,9 @@ class ReturnsHistoryWindow(QWidget):
         table.verticalHeader().setDefaultSectionSize(50)
         table.setStyleSheet("QTableView::item { padding: 0px; margin: 0px; }")
         header = table.horizontalHeader()
+        header.setMinimumSectionSize(115)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        table.setHorizontalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
         action_col_index = next(
             (
                 column
@@ -451,7 +467,7 @@ class ReturnsHistoryWindow(QWidget):
         for column in range(table.columnCount()):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(action_col_index, QHeaderView.ResizeMode.Fixed)
-        table.setColumnWidth(action_col_index, 200)
+        table.setColumnWidth(action_col_index, 280)
 
     def _invoice_action_widget(self, sale_id: int) -> QWidget:
         container = QWidget()
@@ -461,11 +477,11 @@ class ReturnsHistoryWindow(QWidget):
         layout.setSpacing(4)
 
         view_button = QPushButton("View/Print")
-        view_button.setMinimumWidth(75)
+        view_button.setMinimumWidth(120)
         view_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
         view_button.clicked.connect(lambda checked=False, selected_id=sale_id: self._open_recent_sale_dialog(selected_id))
         edit_button = QPushButton("✏️ Edit Invoice")
-        edit_button.setMinimumWidth(100)
+        edit_button.setMinimumWidth(150)
         edit_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
         edit_button.clicked.connect(lambda checked=False, selected_id=sale_id: self._open_edit_invoice_dialog(selected_id))
 
@@ -515,7 +531,7 @@ class ReturnsHistoryWindow(QWidget):
             return
         sale = dict(sale)
         items = self.connection.execute(
-            "SELECT item_name, quantity, unit_price, discount, discount_percent, total FROM sale_items WHERE sale_id = ?",
+            "SELECT item_name, quantity, unit, unit_price, discount, discount_percent, total FROM sale_items WHERE sale_id = ?",
             (sale_id,),
         ).fetchall()
 
@@ -533,16 +549,17 @@ class ReturnsHistoryWindow(QWidget):
         header.addWidget(QLabel(f"Grand Total: Rs. {immutable_total:,.2f}"), 2, 0)
         header.addWidget(QLabel(f"Credit Amount: Rs. {float(sale.get('credit_amount') or 0):,.2f}"), 2, 1)
         layout.addLayout(header)
+        layout.addWidget(QLabel(f"Total Quantities: {format_quantity_totals(items)}"))
 
         preview_table = QTableWidget(0, 6)
-        preview_table.setHorizontalHeaderLabels(["Item Name", "Quantity", "Unit Price", "Discount %", "Discount Rs", "Total"])
+        preview_table.setHorizontalHeaderLabels(["Item Name", "Quantity / Unit", "Unit Rate", "Discount %", "Discount Rs", "Line Total"])
         preview_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         preview_table.setShowGrid(True)
         for row_idx, item in enumerate(items):
             preview_table.insertRow(row_idx)
             preview_table.setItem(row_idx, 0, QTableWidgetItem(item['item_name']))
-            preview_table.setItem(row_idx, 1, QTableWidgetItem(str(item['quantity'])))
+            preview_table.setItem(row_idx, 1, QTableWidgetItem(format_quantity(item['quantity'], item['unit'])))
             preview_table.setItem(row_idx, 2, QTableWidgetItem(f"Rs. {float(item['unit_price'] or 0):,.2f}"))
             discount_pct = float(self._get_item_value(item, 'discount_percent', 0.0) or 0.0)
             preview_table.setItem(row_idx, 3, QTableWidgetItem(f"{discount_pct:.2f}%"))
@@ -773,17 +790,24 @@ class ReturnsHistoryWindow(QWidget):
         btn_save = QPushButton("Save Invoice / محفوظ کریں")
 
         def add_custom_row() -> None:
-            row = {'name': 'Custom Item', 'quantity': 1, 'price': 0.0, 'discount_percent': 0.0, 'product_id': None, 'is_custom': True}
+            row = {'name': 'Custom Item', 'quantity': 1, 'price': 0.0, 'discount_percent': 0.0, 'product_id': None, 'is_custom': True, 'unit': 'pcs'}
             name, ok = QLineEdit().text(), True
             dialog_custom = QDialog(self)
             dialog_custom.setWindowTitle("Custom Item")
             form2 = QFormLayout(dialog_custom)
             item_name = QLineEdit('Loose Paper / Binding Service')
             item_price = QDoubleSpinBox(); item_price.setRange(0.0, 9999999.99); item_price.setDecimals(2); item_price.setValue(0.0)
-            item_qty = QDoubleSpinBox(); item_qty.setRange(0.001, 99999); item_qty.setDecimals(3); item_qty.setValue(1)
+            item_qty = QDoubleSpinBox(); item_qty.setRange(0.001, 99999); item_qty.setDecimals(0); item_qty.setSingleStep(1.0); item_qty.setValue(1)
             item_unit = QComboBox()
             for unit_key in ("pcs", "meter", "gaz"):
                 item_unit.addItem(unit_key, unit_key)
+            def update_custom_quantity_unit() -> None:
+                unit = normalize_unit(item_unit.currentData())
+                item_qty.setDecimals(0 if unit == "pcs" else 3)
+                item_qty.setSingleStep(1.0 if unit == "pcs" else 0.1)
+                item_qty.setSuffix(f" {unit}")
+            item_unit.currentIndexChanged.connect(update_custom_quantity_unit)
+            update_custom_quantity_unit()
             form2.addRow("Product Name", item_name)
             form2.addRow("Unit Price", item_price)
             form2.addRow("Quantity", item_qty)
@@ -795,10 +819,18 @@ class ReturnsHistoryWindow(QWidget):
                 if not item_name.text().strip():
                     QMessageBox.warning(dialog_custom, "Missing Name", "Please enter a custom item name.")
                     return
+                unit = normalize_unit(item_unit.currentData())
+                if not is_valid_quantity(item_qty.value(), unit):
+                    QMessageBox.warning(
+                        dialog_custom,
+                        "Invalid Quantity",
+                        "Piece quantities must be whole numbers; meter and gaz quantities may use up to three decimals.",
+                    )
+                    return
                 row['name'] = item_name.text().strip()
                 row['price'] = float(item_price.value())
                 row['quantity'] = float(item_qty.value())
-                row['unit'] = normalize_unit(item_unit.currentData())
+                row['unit'] = unit
                 self._apply_new_invoice_item_row(item_table, row, item_table.rowCount())
                 dialog_custom.accept()
             buttons2.accepted.connect(accept_custom)
@@ -849,7 +881,8 @@ class ReturnsHistoryWindow(QWidget):
                 product = self.connection.execute("SELECT id, name, barcode, retail_price, wholesale_price, category, unit FROM products WHERE id = ?", (product_id,)).fetchone()
                 if product is None:
                     return
-                quantity_box = QDoubleSpinBox(); quantity_box.setRange(0.001, 99999); quantity_box.setDecimals(3); quantity_box.setValue(1)
+                unit = normalize_unit(product["unit"])
+                quantity_box = QDoubleSpinBox(); quantity_box.setRange(0.001, 99999); quantity_box.setDecimals(0 if unit == "pcs" else 3); quantity_box.setSingleStep(1.0 if unit == "pcs" else 0.1); quantity_box.setSuffix(f" {unit}"); quantity_box.setValue(1)
                 price_box = QDoubleSpinBox(); price_box.setRange(0.0, 9999999.99); price_box.setDecimals(2); price_box.setValue(float(product['retail_price'] or 0.0))
                 discount_box = QDoubleSpinBox(); discount_box.setRange(0.0, 100.0); discount_box.setDecimals(2); discount_box.setValue(0.0)
                 form3 = QFormLayout()
@@ -866,8 +899,12 @@ class ReturnsHistoryWindow(QWidget):
                 form3.addRow(buttons3)
                 buttons3.rejected.connect(qd.reject)
                 def commit_inventory() -> None:
-                    if quantity_box.value() <= 0:
-                        QMessageBox.warning(qd, "Invalid Quantity", "Quantity must be greater than zero.")
+                    if not is_valid_quantity(quantity_box.value(), unit):
+                        QMessageBox.warning(
+                            qd,
+                            "Invalid Quantity",
+                            "Piece quantities must be whole numbers; meter and gaz quantities may use up to three decimals.",
+                        )
                         return
                     self._apply_new_invoice_item_row(item_table, {
                         'name': product['name'],
@@ -876,7 +913,7 @@ class ReturnsHistoryWindow(QWidget):
                         'discount_percent': float(discount_box.value()),
                         'product_id': product['id'],
                         'is_custom': False,
-                        'unit': normalize_unit(product["unit"]),
+                        'unit': unit,
                     }, item_table.rowCount())
                     qd.accept()
                 buttons3.accepted.connect(commit_inventory)
@@ -901,14 +938,26 @@ class ReturnsHistoryWindow(QWidget):
                     discount_pct = float((item_table.item(row_idx, 3).text() if item_table.item(row_idx, 3) else "0").strip() or 0.0)
                     product_id_text = item_table.item(row_idx, 5).text().strip() if item_table.item(row_idx, 5) else ""
                     is_custom = (item_table.item(row_idx, 6).text().strip() if item_table.item(row_idx, 6) else "0") == "1"
+                    unit = normalize_unit(
+                        item_table.item(row_idx, 7).text()
+                        if item_table.item(row_idx, 7) else "pcs"
+                    )
                     if quantity <= 0 or not item_name:
                         continue
+                    if not is_valid_quantity(quantity, unit):
+                        QMessageBox.warning(
+                            dialog,
+                            "Invalid Quantity",
+                            f"{item_name}: piece quantities must be whole numbers; meter and gaz quantities may use up to three decimals.",
+                        )
+                        return
                     raw_items.append({
                         "item_name": item_name,
                         "quantity": quantity,
                         "unit_price": price,
                         "discount_percent": discount_pct,
                         "product_id": None if is_custom or not product_id_text else int(product_id_text),
+                        "unit": unit,
                     })
 
                 payload = calculate_cart_payload(raw_items, bill_discount=fixed_discount_input.value())
@@ -1276,11 +1325,15 @@ class ReturnsHistoryWindow(QWidget):
         self.preview_items_table.setRowCount(len(items))
         # Return table (editable qty)
         self.return_items_table.setRowCount(len(items))
+        self.return_quantity_summary_label.setText(
+            f"Invoice quantities: {format_quantity_totals(items)}"
+        )
 
         for row_idx, item in enumerate(items):
+            unit = normalize_unit(item["unit"])
             # Preview
             self.preview_items_table.setItem(row_idx, 0, QTableWidgetItem(item['item_name']))
-            self.preview_items_table.setItem(row_idx, 1, QTableWidgetItem(str(item['quantity'])))
+            self.preview_items_table.setItem(row_idx, 1, QTableWidgetItem(format_quantity(item['quantity'], unit)))
             self.preview_items_table.setItem(row_idx, 2, QTableWidgetItem(f"{item['unit_price']:,.2f}"))
             self.preview_items_table.setItem(row_idx, 3, QTableWidgetItem("0"))
             net_total = float(item["total"] or 0.0)
@@ -1293,12 +1346,11 @@ class ReturnsHistoryWindow(QWidget):
             self.return_items_table.setItem(row_idx, 0, QTableWidgetItem(item['item_name']))
             self.return_items_table.setItem(row_idx, 1, QTableWidgetItem(item['barcode']))
             self.return_items_table.setItem(row_idx, 2, QTableWidgetItem(f"{item['unit_price']:,.2f}"))
-            self.return_items_table.setItem(row_idx, 3, QTableWidgetItem(str(item['quantity'])))
-            self.return_items_table.setItem(row_idx, 4, QTableWidgetItem(str(item['total_returned'])))
+            self.return_items_table.setItem(row_idx, 3, QTableWidgetItem(format_quantity(item['quantity'], unit)))
+            self.return_items_table.setItem(row_idx, 4, QTableWidgetItem(format_quantity(item['total_returned'], unit)))
 
             # Return Qty input
             return_qty_widget = QDoubleSpinBox()
-            unit = normalize_unit(item["unit"])
             return_qty_widget.setDecimals(0 if unit == "pcs" else 3)
             return_qty_widget.setSingleStep(1.0 if unit == "pcs" else 0.1)
             return_qty_widget.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
@@ -1307,7 +1359,7 @@ class ReturnsHistoryWindow(QWidget):
             )
             return_qty_widget.setRange(0.0, remaining_qty)
             return_qty_widget.setValue(0)
-            return_qty_widget.setSuffix("")
+            return_qty_widget.setSuffix(f" {unit}")
             return_qty_widget.setSpecialValueText("0")
             return_qty_widget.setProperty('item_data', item)
             return_qty_widget.valueChanged.connect(lambda value, row=row_idx: self._update_return_amount(row, 5))
@@ -1416,6 +1468,7 @@ class ReturnsHistoryWindow(QWidget):
         if reply == QMessageBox.StandardButton.No: return
 
         try:
+            returned_items = []
             with self.connection:
                 for row in range(self.return_items_table.rowCount()):
                     return_qty_widget = self.return_items_table.cellWidget(row, 5)
@@ -1458,6 +1511,11 @@ class ReturnsHistoryWindow(QWidget):
                     if purchased_qty <= 0:
                         raise ValueError("The original invoice quantity is invalid.")
                     return_amount = round(line_total * return_qty / purchased_qty, 2)
+                    returned_items.append({
+                        "item_name": self._get_item_value(item_data, "item_name", "Item"),
+                        "quantity": return_qty,
+                        "unit": unit,
+                    })
 
                     self.connection.execute("""
                         INSERT INTO sale_returns (sale_item_id, sale_id, product_id, return_quantity, return_amount, return_date, processed_by, unit)
@@ -1477,12 +1535,16 @@ class ReturnsHistoryWindow(QWidget):
                         self.connection.execute("UPDATE products SET stock = stock + ? WHERE id = ?", (return_qty, self._get_item_value(item_data, 'product_id')))
 
                 if self._current_invoice_data.get('is_khata'):
+                    return_details = format_item_quantities(returned_items)
                     self.connection.execute("""
-                        INSERT INTO customer_ledger(customer_id, transaction_date, invoice_no, credit, note)
-                        VALUES (?, ?, ?, ?, ?)
+                        INSERT INTO customer_ledger(
+                            customer_id, transaction_date, invoice_no, credit, note, description
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?)
                     """, (
                         self._current_invoice_data['customer_id'], datetime.now().isoformat(),
-                        self._current_invoice_data['invoice_no'], total_refund, "Item Return"
+                        self._current_invoice_data['invoice_no'], total_refund, "Item Return",
+                        f"Returned: {return_details}" if return_details else "Item Return",
                     ))
                 else:
                     self.connection.execute("""
