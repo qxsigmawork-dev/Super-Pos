@@ -683,7 +683,7 @@ def test_close_session_tile_uses_only_custom_label():
 
 
 def test_invoice_history_action_column_and_buttons_keep_minimum_sizes():
-    from PySide6.QtWidgets import QHeaderView, QPushButton, QSizePolicy, QSpinBox, QTableWidget
+    from PySide6.QtWidgets import QDoubleSpinBox, QHeaderView, QPushButton, QSizePolicy, QTableWidget
     from views.returns_history_window import ReturnsHistoryWindow
 
     _application()
@@ -695,7 +695,7 @@ def test_invoice_history_action_column_and_buttons_keep_minimum_sizes():
     ReturnsHistoryWindow._configure_invoice_action_column(table)
 
     assert table.horizontalHeader().sectionResizeMode(6) == QHeaderView.ResizeMode.Fixed
-    assert table.columnWidth(6) == 200
+    assert table.columnWidth(6) == 280
     assert table.verticalHeader().minimumSectionSize() == 50
     assert table.verticalHeader().defaultSectionSize() == 50
     assert all(
@@ -706,8 +706,8 @@ def test_invoice_history_action_column_and_buttons_keep_minimum_sizes():
     action_widget = ReturnsHistoryWindow._invoice_action_widget(SimpleNamespace(), 1)
     view_button, edit_button = action_widget.findChildren(QPushButton)
     margins = action_widget.layout().contentsMargins()
-    assert view_button.minimumWidth() == 75
-    assert edit_button.minimumWidth() == 100
+    assert view_button.minimumWidth() == 120
+    assert edit_button.minimumWidth() == 150
     assert (margins.left(), margins.top(), margins.right(), margins.bottom()) == (0, 0, 0, 0)
     assert action_widget.sizePolicy().verticalPolicy() == QSizePolicy.Policy.Expanding
     assert all(
@@ -727,16 +727,22 @@ def test_invoice_history_action_column_and_buttons_keep_minimum_sizes():
         history_window.connection.execute(
             """CREATE TABLE sale_items (
                 id INTEGER PRIMARY KEY, sale_id INTEGER, item_name TEXT,
-                barcode TEXT, unit_price REAL, quantity REAL, product_id INTEGER
+                barcode TEXT, unit_price REAL, quantity REAL, discount_percent REAL,
+                total REAL, product_id INTEGER, unit TEXT
             )"""
         )
         history_window.connection.execute(
-            "INSERT INTO sale_items VALUES (1, 1, 'Notebook', 'NB-1', 50, 2, NULL)"
+            """
+            INSERT INTO sale_items(
+                id, sale_id, item_name, barcode, unit_price, quantity,
+                discount_percent, total, product_id, unit
+            ) VALUES (1, 1, 'Notebook', 'NB-1', 50, 2, 0, 100, NULL, 'pcs')
+            """
         )
         history_window.connection.commit()
         history_window._load_invoice_items(1)
         return_qty = return_table.cellWidget(0, 5)
-        assert isinstance(return_qty, QSpinBox)
+        assert isinstance(return_qty, QDoubleSpinBox)
         assert return_qty.sizePolicy().verticalPolicy() == QSizePolicy.Policy.Expanding
     finally:
         history_window.close()

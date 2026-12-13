@@ -23,6 +23,11 @@ from services.google_drive_backup import (
     get_google_drive_connection_state,
 )
 from utils.khata_reminders import DEFAULT_KHATA_REMINDER_TEMPLATE, setting_is_enabled
+from utils.delete_protection import (
+    PIN_ENABLED_SETTING,
+    PIN_HASH_SETTING,
+    hash_delete_pin,
+)
 
 try:
     from google import genai
@@ -183,6 +188,9 @@ class SystemSettingsWindow(QWidget):
         main_layout = QVBoxLayout(self)
         
         self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.tabBar().setExpanding(False)
+        self.tabs.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
         main_layout.addWidget(self.tabs)
 
         # Create tabs
@@ -192,6 +200,7 @@ class SystemSettingsWindow(QWidget):
         self.tabs.addTab(self._create_backup_tab(), "Database & Backup")
         self.tabs.addTab(self._create_ai_tab(), "AI Settings")
         self.tabs.addTab(self._create_additional_settings_tab(), "Additional Settings")
+        self.tabs.addTab(self._create_recycle_bin_tab(), "Recycle Bin")
         self.tabs.addTab(self._create_appearance_tab(), "Appearance")
         
         # Action buttons
@@ -790,6 +799,11 @@ class SystemSettingsWindow(QWidget):
             for worker in workers:
                 if worker.parent() is self:
                     worker.setParent(app)
+        if hasattr(self, "recycle_bin_widget"):
+            self.recycle_bin_widget.close()
+        if getattr(self, "_owns_recycle_bin_db", False):
+            self._recycle_bin_db.connection.close()
+            self._owns_recycle_bin_db = False
         event.accept()
 
 
@@ -890,8 +904,54 @@ class SystemSettingsWindow(QWidget):
         template_help.setStyleSheet("color: #475569; font-weight: 400;")
         khata_layout.addRow(template_help)
         layout.addWidget(khata_group)
+
         layout.addStretch()
         return widget
+
+    def _create_recycle_bin_tab(self):
+        """Create the 30-day restore view and its Delete PIN controls."""
+        from views.recycle_bin_window import RecycleBinWindow
+
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(12, 12, 12, 12)
+        recycle_db = self.db
+        self._owns_recycle_bin_db = recycle_db is None or not hasattr(
+            recycle_db, "connection"
+        )
+        if self._owns_recycle_bin_db:
+            from database.db_manager import DatabaseManager
+            recycle_db = DatabaseManager(get_db_connection())
+        self._recycle_bin_db = recycle_db
+        self.recycle_bin_widget = RecycleBinWindow(db_manager=recycle_db, parent=widget)
+        layout.addWidget(self.recycle_bin_widget, 3)
+        layout.addWidget(self._create_delete_protection_group(), 1)
+        return widget
+
+    def _create_delete_protection_group(self):
+        group = QGroupBox("Delete Protection")
+        delete_layout = QFormLayout(group)
+        self.delete_pin_enabled_check = QCheckBox(
+            "Require Delete PIN before moving protected records to the Recycle Bin"
+        )
+        self.delete_pin_input = QLineEdit()
+        self.delete_pin_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.delete_pin_input.setMaxLength(12)
+        self.delete_pin_input.setPlaceholderText("Leave blank to keep the current PIN")
+        self.delete_pin_confirm_input = QLineEdit()
+        self.delete_pin_confirm_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.delete_pin_confirm_input.setMaxLength(12)
+        self.delete_pin_confirm_input.setPlaceholderText("Re-enter new PIN")
+        delete_layout.addRow(self.delete_pin_enabled_check)
+        delete_layout.addRow("New Delete PIN (4-12 digits):", self.delete_pin_input)
+        delete_layout.addRow("Confirm New PIN:", self.delete_pin_confirm_input)
+        delete_help = QLabel(
+            "PINs are stored as salted PBKDF2 hashes. PIN verification is disabled by default; "
+            "when enabled, supported delete actions ask for the PIN before deletion."
+        )
+        delete_help.setWordWrap(True)
+        delete_layout.addRow(delete_help)
+        return group
 
     def _open_thermal_designer(self):
         """Open the live thermal receipt designer from the printer settings section."""
@@ -961,7 +1021,8 @@ class SystemSettingsWindow(QWidget):
                 background: #F1F5F9;
                 border: 2px solid #E2E8F0;
                 border-bottom: 0px;
-                padding: 10px 20px;
+                min-width: 105px;
+                padding: 8px 12px;
                 font-weight: 700;
                 color: #475569;
             }
@@ -1199,11 +1260,64 @@ class SystemSettingsWindow(QWidget):
         except (json.JSONDecodeError, IOError) as e:
             QMessageBox.warning(self, "Load Error", f"Could not load settings file: {e}. Loading default settings.")
             self._populate_ui_from_settings(self.DEFAULT_SETTINGS)
+        self._load_delete_pin_settings()
         self._load_google_drive_settings()
+
+    def _settings_db(self):
+        db = self.db
+        if db is None:
+            from database.db_manager import DatabaseManager
+            db = DatabaseManager(get_db_connection())
+        elif not hasattr(db, "get_setting"):
+            from database.db_manager import DatabaseManager
+            db = DatabaseManager(db)
+        return db
+
+    def _load_delete_pin_settings(self):
+        try:
+            db = self._settings_db()
+            self.delete_pin_enabled_check.setChecked(
+                setting_is_enabled(db.get_setting(PIN_ENABLED_SETTING, "false"))
+            )
+            self.delete_pin_input.clear()
+            self.delete_pin_confirm_input.clear()
+            if self.db is None:
+                db.connection.close()
+        except Exception as error:
+            QMessageBox.warning(self, "Delete PIN Settings", f"Could not load Delete PIN settings.\n{error}")
 
     def _save_settings(self):
         """Saves the current settings to config.json and the SQLite settings table."""
         current_settings = self._gather_current_settings()
+        new_pin = self.delete_pin_input.text()
+        confirmation = self.delete_pin_confirm_input.text()
+        if new_pin or confirmation:
+            if new_pin != confirmation:
+                QMessageBox.warning(self, "Delete PIN", "The new PIN and confirmation do not match.")
+                return
+            try:
+                new_pin_hash = hash_delete_pin(new_pin)
+            except ValueError as error:
+                QMessageBox.warning(self, "Delete PIN", str(error))
+                return
+        else:
+            new_pin_hash = ""
+        if self.delete_pin_enabled_check.isChecked() and not new_pin_hash:
+            try:
+                check_db = self._settings_db()
+                existing_pin_hash = check_db.get_setting(PIN_HASH_SETTING, "")
+                if self.db is None:
+                    check_db.connection.close()
+            except Exception as error:
+                QMessageBox.critical(self, "Delete PIN", f"Could not verify the saved Delete PIN.\n{error}")
+                return
+            if not existing_pin_hash:
+                QMessageBox.warning(
+                    self,
+                    "Delete PIN Required",
+                    "Set a Delete PIN before enabling PIN verification.",
+                )
+                return
         try:
             with open(self.CONFIG_FILE, 'w', encoding='utf-8') as f:
                 json.dump(current_settings, f, indent=4)
@@ -1251,6 +1365,13 @@ class SystemSettingsWindow(QWidget):
                     "khata_reminder_template",
                     current_settings["khata_reminder_template"],
                 )
+                existing_pin_hash = db.get_setting(PIN_HASH_SETTING, "")
+                if new_pin_hash:
+                    db.set_setting(PIN_HASH_SETTING, new_pin_hash)
+                db.set_setting(
+                    PIN_ENABLED_SETTING,
+                    str(self.delete_pin_enabled_check.isChecked()).lower(),
+                )
             except Exception as error:
                 QMessageBox.critical(
                     self,
@@ -1263,6 +1384,8 @@ class SystemSettingsWindow(QWidget):
                     db.connection.close()
 
             QMessageBox.information(self, "Success", "All settings have been saved successfully.")
+            self.delete_pin_input.clear()
+            self.delete_pin_confirm_input.clear()
             self.settings_saved.emit()
             if self.branding_callback is not None:
                 self.branding_callback()

@@ -35,7 +35,8 @@ from views.ai_assistant_widget import AIAssistantWidget
 from views.supplier_window import SupplierWindow
 from views.messaging_window import MessagingWindow
 from views.messaging_widget import MessagingWidget
-from views.cashflow_window import CashflowWindow
+from views.internal_accounts_window import InternalAccountsWindow
+from services.recycle_bin import ensure_recycle_bin_schema, purge_expired
 from views.ledger_dialog import LedgerDialog
 from views.dahua_camera_widget import DahuaCameraWidget
 from services.voice_service import VoiceCommandThread
@@ -70,6 +71,7 @@ class MainDashboardView(QWidget):
         self.setObjectName("LaunchDashboard")
         self.user_info = user_info or {"display_name": "Not signed in", "role": "Unknown"}
         self.db = db_manager or DatabaseManager(sqlite3.connect(str(DB_PATH)))
+        ensure_recycle_bin_schema(self.db.connection)
         ensure_user_permissions_schema(self.db.connection)
         logged_in_username = self.user_info.get("username") or self.user_info.get("display_name", "")
         self.ai_agent = SuperPOSAgent(
@@ -162,7 +164,7 @@ class MainDashboardView(QWidget):
             ("LEDGER", "customer.png"),
             ("BARCODE GEN", "barcode.png"),
             ("EXPENSE TRACKER", "expense.png"),
-            ("CASH FLOW", "cash.png"),
+            ("INTERNAL ACCOUNTS", "cash.png"),
             ("PERFORMANCE REPORTS", "reports.png"),
             ("MESSAGING", "messaging.png"),
             ("AI ASSISTANT", "ai.png"),
@@ -227,6 +229,10 @@ class MainDashboardView(QWidget):
         self.stats_timer.setInterval(5000)
         self.stats_timer.timeout.connect(self.refresh_statistics_board)
         self.stats_timer.start()
+        self.recycle_cleanup_timer = QTimer(self)
+        self.recycle_cleanup_timer.setInterval(60 * 60 * 1000)
+        self.recycle_cleanup_timer.timeout.connect(self._purge_expired_recycle_items)
+        self.recycle_cleanup_timer.start()
         self.refresh_statistics_board()
         QTimer.singleShot(0, self._position_assistant_footer)
 
@@ -494,6 +500,10 @@ class MainDashboardView(QWidget):
         self.cash_label.setObjectName("StatMetric")
         self.cash_label.setWordWrap(True)
 
+        self.internal_accounts_label = QLabel("Internal Accounts: Rs. 0")
+        self.internal_accounts_label.setObjectName("StatMetric")
+        self.internal_accounts_label.setWordWrap(True)
+
         self.sales_label = QLabel("Today's Sales: 0")
         self.sales_label.setObjectName("StatMetric")
         self.sales_label.setWordWrap(True)
@@ -513,6 +523,7 @@ class MainDashboardView(QWidget):
         self.sync_label.setWordWrap(True)
 
         metrics_layout.addWidget(self.cash_label)
+        metrics_layout.addWidget(self.internal_accounts_label)
         metrics_layout.addWidget(self.sales_label)
         metrics_layout.addWidget(self.sales_breakdown_label)
         stock_row = QWidget(); stock_row.setStyleSheet("background:transparent; border:none;")
@@ -689,6 +700,20 @@ class MainDashboardView(QWidget):
             cash_in_hand = opening_balance + cash_sales + khata_recoveries - cash_expenses
             if self._is_valid_qt_object(self.cash_label):
                 self.cash_label.setText(f"Cash In Hand: {cash_in_hand:,.0f}")
+            account_balance = 0.0
+            if self._table_exists(cursor, "internal_accounts"):
+                cursor.execute(
+                    """
+                    SELECT
+                        (SELECT COALESCE(SUM(opening_balance), 0) FROM internal_accounts) +
+                        (SELECT COALESCE(SUM(credit - debit), 0) FROM internal_account_ledger)
+                    """
+                )
+                account_balance = float(cursor.fetchone()[0] or 0)
+            if self._is_valid_qt_object(self.internal_accounts_label):
+                self.internal_accounts_label.setText(
+                    f"Internal Accounts: Rs. {account_balance:,.0f}"
+                )
             if self._is_valid_qt_object(self.sync_label):
                 self.sync_label.setText("Cloud Sync Status: <span style='color:#00f5d4;'>Active</span>")
 
@@ -696,6 +721,8 @@ class MainDashboardView(QWidget):
             print(f"DBError refreshing statistics board: {exc}")
             if self._is_valid_qt_object(self.cash_label):
                 self.cash_label.setText("Cash In Hand: 0")
+            if self._is_valid_qt_object(self.internal_accounts_label):
+                self.internal_accounts_label.setText("Internal Accounts: Rs. 0")
             if self._is_valid_qt_object(self.sales_label):
                 self.sales_label.setText("Today's Sales: 0")
             if self._is_valid_qt_object(self.sales_breakdown_label):
@@ -714,6 +741,13 @@ class MainDashboardView(QWidget):
             if conn:
                 conn.close()
 
+    def _purge_expired_recycle_items(self) -> None:
+        try:
+            with self.db.connection:
+                purge_expired(self.db.connection)
+        except sqlite3.Error:
+            LOG.exception("Unable to purge expired Recycle Bin records")
+
     def _module_handlers(self):
         """Return the explicit, stable slot for every launchpad button."""
         return {
@@ -725,7 +759,8 @@ class MainDashboardView(QWidget):
             "EXPENSE TRACKER": self.open_expense_tracker,
             "PERFORMANCE REPORTS": self.open_reports,
             "BARCODE GEN": self.open_barcode_generator,
-            "CASH FLOW": self.open_cash_flow,
+            "INTERNAL ACCOUNTS": self.open_internal_accounts,
+            "CASH FLOW": self.open_internal_accounts,
             "USER MANAGEMENT": self.open_user_management,
             "SYSTEM SETTINGS": self.open_settings,
             "DATABASE": self.open_database_hub,
@@ -800,7 +835,8 @@ class MainDashboardView(QWidget):
     def open_expense_tracker(self): return self._launch_fresh("expense_tracker", ExpenseWindow)
     def open_reports(self): return self._launch_fresh("reports", ReportsWindow, maximized=True)
     def open_barcode_generator(self): return self._launch_fresh("barcode_generator", lambda: BarcodeGeneratorDialog(self))
-    def open_cash_flow(self): return self._launch_fresh("cash_flow", lambda: CashflowWindow(user_name=self.user_info.get("display_name", "Unknown")))
+    def open_internal_accounts(self): return self._launch_fresh("internal_accounts", lambda: InternalAccountsWindow(db_manager=self.db))
+    def open_cash_flow(self): return self.open_internal_accounts()
     def open_backup(self): return self._launch_fresh("backup", lambda: BackupWindow(parent=self))
     def open_user_management(self): return self._launch_fresh("user_management", lambda: UserManagementWindow(user_info=self.user_info))
     def open_settings(self, action=None):

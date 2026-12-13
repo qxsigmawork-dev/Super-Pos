@@ -84,6 +84,10 @@ def auto_patch_database(target: Any = None) -> None:
             pass
 
         ensure_supplier_name_schema(conn)
+        from services.internal_accounts import ensure_internal_accounts_schema
+        from services.recycle_bin import ensure_recycle_bin_schema
+        ensure_internal_accounts_schema(conn)
+        ensure_recycle_bin_schema(conn)
         conn.commit()
         if should_close:
             conn.close()
@@ -310,14 +314,32 @@ class DatabaseManager:
         except sqlite3.Error:
             return False
 
-    def delete_product(self, product_id: int | str) -> bool:
-        """Delete a product and invalidate the cached voice catalog."""
+    def delete_product(self, product_id: int | str, *, pin: str | None = None) -> bool:
+        """Move a product to the recycle bin and invalidate the cached voice catalog."""
         try:
+            from services.recycle_bin import soft_delete
+            from utils.delete_protection import PIN_ENABLED_SETTING, PIN_HASH_SETTING, verify_pin_hash
+
+            if self.get_setting(PIN_ENABLED_SETTING, "false").lower() == "true":
+                saved_pin_hash = self.get_setting(PIN_HASH_SETTING, "")
+                if not pin or not verify_pin_hash(pin, saved_pin_hash):
+                    return False
+            row = self.connection.execute(
+                "SELECT name FROM products WHERE id = ?", (int(product_id),)
+            ).fetchone()
+            if row is None:
+                return False
             with self.connection:
-                self.connection.execute("DELETE FROM products WHERE id = ?", (int(product_id),))
+                soft_delete(
+                    self.connection,
+                    entity_type="Product",
+                    table="products",
+                    record_id=int(product_id),
+                    summary=str(row["name"] if isinstance(row, sqlite3.Row) else row[0]),
+                )
             self.invalidate_catalog_cache()
             return True
-        except sqlite3.Error:
+        except (sqlite3.Error, ValueError, LookupError):
             return False
 
     def bulk_import_products(self, products: list[dict[str, Any]]) -> int:
@@ -379,6 +401,10 @@ class DatabaseManager:
             pass
 
         ensure_supplier_name_schema(self.connection)
+        from services.internal_accounts import ensure_internal_accounts_schema
+        from services.recycle_bin import ensure_recycle_bin_schema
+        ensure_internal_accounts_schema(self.connection)
+        ensure_recycle_bin_schema(self.connection)
 
         # 3. Customer balance columns
         self.ensure_customer_balance_columns()

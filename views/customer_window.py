@@ -43,6 +43,9 @@ from utils.pdf_utils import export_html_to_pdf
 from database.db_manager import get_shop_metadata
 from views.messaging_widget import ApiRequestThread
 from utils.khata_reminders import ensure_khata_reminder_schema
+from services.recycle_bin import soft_delete
+from utils.delete_protection import require_delete_pin
+from database.db_manager import DatabaseManager
 
 
 class CustomerEditDialog(QDialog):
@@ -626,19 +629,27 @@ class CustomerWindow(QWidget):
             return
 
         customer_name = self.customer_name_label.text()
-        reply = QMessageBox.question(self, "Confirm Deletion", f"Are you sure you want to delete the customer '{customer_name}'? This action cannot be undone.", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        reply = QMessageBox.question(self, "Move to Recycle Bin", f"Move customer '{customer_name}' to the 30-day Recycle Bin?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
 
         if reply == QMessageBox.StandardButton.Yes:
+            if not require_delete_pin(self, DatabaseManager(connection=self.connection)):
+                return
             try:
                 with self.connection:
-                    # Foreign key with ON DELETE CASCADE should handle ledger entries
-                    self.connection.execute("DELETE FROM customers WHERE id = ?", (self.selected_customer_id,))
+                    soft_delete(
+                        self.connection,
+                        entity_type="Customer",
+                        table="customers",
+                        record_id=self.selected_customer_id,
+                        summary=customer_name,
+                        child_tables=(("customer_ledger", "customer_id"),),
+                    )
                 
                 self.selected_customer_id = None
                 self.load_customers()
                 self.load_selected_customer() # Resets the detail view
-                QMessageBox.information(self, "Success", f"Customer '{customer_name}' has been deleted.")
-            except sqlite3.Error as e:
+                QMessageBox.information(self, "Moved to Recycle Bin", f"Customer '{customer_name}' moved to the 30-day Recycle Bin.")
+            except (sqlite3.Error, ValueError, LookupError) as e:
                 QMessageBox.critical(self, "Deletion Failed", f"Could not delete the customer.\n{e}")
 
     def receive_payment(self) -> None:
@@ -765,11 +776,19 @@ class CustomerWindow(QWidget):
 
         if reply != QMessageBox.StandardButton.Yes:
             return
+        if not require_delete_pin(self, DatabaseManager(connection=self.connection)):
+            return
 
         try:
             # Perform deletion and optional balance adjustment inside a transaction
             with self.connection:
-                cur = self.connection.execute("DELETE FROM customer_ledger WHERE id = ?", (txn_id,))
+                soft_delete(
+                    self.connection,
+                    entity_type="Customer ledger entry",
+                    table="customer_ledger",
+                    record_id=int(txn_id),
+                    summary=f"Customer #{self.selected_customer_id}: {debit:,.2f} debit / {credit:,.2f} credit",
+                )
                 # If the customers table has a `current_balance` column, adjust it
                 cols = {row["name"] for row in self.connection.execute("PRAGMA table_info(customers)")}
                 if "current_balance" in cols:
@@ -779,10 +798,10 @@ class CustomerWindow(QWidget):
                         (net_effect, self.selected_customer_id),
                     )
 
-            QMessageBox.information(self, "Deleted", "Transaction successfully deleted.")
+            QMessageBox.information(self, "Moved to Recycle Bin", "Transaction moved to the 30-day Recycle Bin.")
             # Refresh the ledger view for the active customer
             self.load_selected_customer()
-        except sqlite3.Error as e:
+        except (sqlite3.Error, ValueError, LookupError) as e:
             QMessageBox.critical(self, "Database Error", f"Could not delete transaction: {e}")
 
     def add_previous_credit(self) -> None:

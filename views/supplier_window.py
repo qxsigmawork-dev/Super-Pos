@@ -7,6 +7,8 @@ from pathlib import Path
 from utils.db_path_resolver import get_resource_path
 from db_helper import DB_PATH
 from database.db_manager import DatabaseManager, ensure_supplier_name_schema
+from services.recycle_bin import soft_delete
+from utils.delete_protection import require_delete_pin
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QGroupBox, QMessageBox, QGridLayout, QTableWidget,
@@ -375,18 +377,35 @@ class SupplierWindow(QWidget):
 
     def _delete_supplier(self):
         if self.selected_supplier_id is None: return
+        with sqlite3.connect(self.DB_FILE) as conn:
+            supplier = conn.execute(
+                "SELECT company_name FROM suppliers WHERE id = ?",
+                (self.selected_supplier_id,),
+            ).fetchone()
+        if supplier is None:
+            self._show_message("Supplier Not Found", "The selected supplier no longer exists.")
+            return
         reply = QMessageBox.warning(self, "Confirm Deletion", 
-                                    "Are you sure you want to delete this supplier and all their transactions? This action cannot be undone.",
+                                    "Move this supplier and their ledger transactions to the 30-day Recycle Bin?",
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.No: return
+        with sqlite3.connect(self.DB_FILE) as conn:
+            if not require_delete_pin(self, DatabaseManager(connection=conn)):
+                return
         
         try:
             with sqlite3.connect(self.DB_FILE) as conn:
-                conn.execute("DELETE FROM suppliers WHERE id=?", (self.selected_supplier_id,))
-                conn.commit()
-            self._show_message("Success", "Supplier deleted.")
+                soft_delete(
+                    conn,
+                    entity_type="Supplier",
+                    table="suppliers",
+                    record_id=self.selected_supplier_id,
+                    summary=str(supplier[0] or ""),
+                    child_tables=(("supplier_ledger", "supplier_id"),),
+                )
+            self._show_message("Success", "Supplier moved to the Recycle Bin.")
             self.load_suppliers()
-        except sqlite3.Error as e:
+        except (sqlite3.Error, ValueError, LookupError) as e:
             msg = f"Failed to delete supplier: {e}"
             self._show_message("Database Error", msg)
             

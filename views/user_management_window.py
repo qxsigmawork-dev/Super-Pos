@@ -13,6 +13,8 @@ from utils.db_path_resolver import get_resource_path
 from database.db_manager import get_shop_metadata
 from db_helper import DB_PATH
 from services.user_service import UserService
+from database.db_manager import DatabaseManager
+from utils.delete_protection import request_delete_pin
 from utils.module_permissions import (
     DASHBOARD_MODULES,
     default_permissions_for_role,
@@ -635,16 +637,23 @@ class UserManagementWindow(QWidget):
             confirmation = QMessageBox.question(
                 self,
                 "Confirm Delete",
-                f"Are you sure you want to permanently delete the user '{user['username']}'?",
+                f"Move user '{user['username']}' to the 30-day Recycle Bin?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
             if confirmation != QMessageBox.StandardButton.Yes:
                 return
+            with sqlite3.connect(self.db_path) as connection:
+                delete_pin = request_delete_pin(
+                    self,
+                    DatabaseManager(connection=connection),
+                )
+            if delete_pin is None:
+                return
             username = self.user_service.delete_user(
-                self._actor_id(), self.current_user_id
+                self._actor_id(), self.current_user_id, delete_pin=delete_pin
             )
-            self._show_message("Success", f"User '{username}' has been deleted.", QMessageBox.Icon.Information)
+            self._show_message("Success", f"User '{username}' moved to the 30-day Recycle Bin.", QMessageBox.Icon.Information)
             self.load_users()
             self.clear_inputs()
             self.user_updated.emit()

@@ -61,6 +61,8 @@ from services.whatsapp_service import MessageQueueManager, format_pakistan_phone
 from services.voice_service import VoiceCommandThread
 from sound_service import play_sale_complete_sound
 from database.db_manager import DatabaseManager, get_shop_metadata
+from services.recycle_bin import soft_delete
+from utils.delete_protection import require_delete_pin
 from services.calculator import calculate_cart_payload
 
 
@@ -2628,11 +2630,23 @@ class HeldBillsDialog(QDialog):
         
         if reply == QMessageBox.StandardButton.Yes:
             try:
-                self.connection.execute("DELETE FROM held_sales WHERE id = ?", (bill_id,))
-                self.connection.commit()
+                if not require_delete_pin(self, self.db_manager):
+                    return
+                bill = self.connection.execute(
+                    "SELECT customer_name FROM held_sales WHERE id = ?", (bill_id,)
+                ).fetchone()
+                if bill is None:
+                    raise LookupError("Held bill no longer exists.")
+                soft_delete(
+                    self.connection,
+                    entity_type="Held sale",
+                    table="held_sales",
+                    record_id=bill_id,
+                    summary=str(bill["customer_name"] or f"Held sale #{bill_id}"),
+                )
                 self.table.removeRow(row)
-                QMessageBox.information(self, "Deleted", "Held bill has been deleted.")
-            except Exception as e:
+                QMessageBox.information(self, "Moved to Recycle Bin", "Held bill moved to the 30-day Recycle Bin.")
+            except (sqlite3.Error, LookupError, ValueError) as e:
                 QMessageBox.critical(self, "Error", f"Failed to delete bill: {e}")
     
     def get_resumed_data(self):

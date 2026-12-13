@@ -141,6 +141,10 @@ class ReturnsHistoryWindow(QWidget):
                 background-color: #F1F5F9;
             }}
             QTableWidget::item:selected {{ background-color: #DBEAFE; color: #1E293B; }}
+            QTabBar::tab {{
+                min-width: 150px;
+                padding: 8px 12px;
+            }}
             QHeaderView::section {{
                 background-color: #1E3A8A;
                 color: #FFFFFF;
@@ -164,6 +168,8 @@ class ReturnsHistoryWindow(QWidget):
         root_layout.setContentsMargins(12, 12, 12, 12)
 
         tabs = QTabWidget()
+        tabs.setUsesScrollButtons(True)
+        tabs.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
         tabs.currentChanged.connect(self._on_history_tab_changed)
 
         # --- Tab 1: History & Insights ---
@@ -443,6 +449,9 @@ class ReturnsHistoryWindow(QWidget):
         table.verticalHeader().setDefaultSectionSize(50)
         table.setStyleSheet("QTableView::item { padding: 0px; margin: 0px; }")
         header = table.horizontalHeader()
+        header.setMinimumSectionSize(115)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        table.setHorizontalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
         action_col_index = next(
             (
                 column
@@ -458,7 +467,7 @@ class ReturnsHistoryWindow(QWidget):
         for column in range(table.columnCount()):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(action_col_index, QHeaderView.ResizeMode.Fixed)
-        table.setColumnWidth(action_col_index, 200)
+        table.setColumnWidth(action_col_index, 280)
 
     def _invoice_action_widget(self, sale_id: int) -> QWidget:
         container = QWidget()
@@ -468,11 +477,11 @@ class ReturnsHistoryWindow(QWidget):
         layout.setSpacing(4)
 
         view_button = QPushButton("View/Print")
-        view_button.setMinimumWidth(75)
+        view_button.setMinimumWidth(120)
         view_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
         view_button.clicked.connect(lambda checked=False, selected_id=sale_id: self._open_recent_sale_dialog(selected_id))
         edit_button = QPushButton("✏️ Edit Invoice")
-        edit_button.setMinimumWidth(100)
+        edit_button.setMinimumWidth(150)
         edit_button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
         edit_button.clicked.connect(lambda checked=False, selected_id=sale_id: self._open_edit_invoice_dialog(selected_id))
 

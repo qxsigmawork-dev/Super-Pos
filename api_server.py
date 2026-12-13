@@ -6,12 +6,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PySide6.QtWidgets import QApplication
 from utils.db_path_resolver import get_db_connection, get_resource_path
 from views.customer_window import CustomerWindow
+from services.recycle_bin import ensure_recycle_bin_schema, soft_delete
+from utils.delete_protection import PIN_ENABLED_SETTING, PIN_HASH_SETTING, verify_pin_hash
 
 # Server ki bunyad rakh rahe hain
 app = FastAPI(title="SuperPOS API Server")
@@ -956,14 +958,38 @@ def update_product(id: int, product: ProductCreate):
 
 
 @app.delete("/api/products/{id}")
-def delete_product(id: int):
-    """Delete a product from the SuperPOS database."""
+def delete_product(id: int, delete_pin: Optional[str] = Header(default=None, alias="X-Delete-PIN")):
+    """Move a product to the Recycle Bin, requiring the configured PIN when enabled."""
     connection = None
     try:
         connection = get_db_connection()
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)"
+        )
+        ensure_recycle_bin_schema(connection)
+        enabled = connection.execute(
+            "SELECT value FROM app_settings WHERE key = ?", (PIN_ENABLED_SETTING,)
+        ).fetchone()
+        if enabled and str(enabled[0] or "").lower() == "true":
+            stored_hash = connection.execute(
+                "SELECT value FROM app_settings WHERE key = ?", (PIN_HASH_SETTING,)
+            ).fetchone()
+            if not delete_pin or not stored_hash or not verify_pin_hash(delete_pin, str(stored_hash[0] or "")):
+                raise HTTPException(status_code=403, detail="A valid X-Delete-PIN header is required.")
+        row = connection.execute(
+            "SELECT name FROM products WHERE id = ?", (id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Product not found.")
         with connection:
-            connection.execute("DELETE FROM products WHERE id = ?", (id,))
-        return {"message": "Product deleted successfully!"}
+            soft_delete(
+                connection,
+                entity_type="Product",
+                table="products",
+                record_id=id,
+                summary=str(row[0] or ""),
+            )
+        return {"message": "Product moved to the 30-day Recycle Bin."}
     finally:
         if connection is not None:
             connection.close()
