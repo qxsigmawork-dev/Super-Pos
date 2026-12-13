@@ -49,6 +49,48 @@ def format_quantity(value: Any, unit: Any = "pcs") -> str:
     return f"{format_quantity_number(value)} {normalize_unit(unit)}"
 
 
+def _item_value(item: Any, key: str, default: Any = None) -> Any:
+    if hasattr(item, "get"):
+        return item.get(key, default)
+    try:
+        return item[key] if key in item.keys() else default
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return default
+
+
+def format_quantity_totals(items: Any) -> str:
+    totals = {unit: 0.0 for unit in QUANTITY_UNITS}
+    for item in items or []:
+        try:
+            quantity_value = _item_value(item, "quantity")
+            if quantity_value in (None, ""):
+                quantity_value = _item_value(item, "qty", 0)
+            quantity = float(quantity_value or 0)
+            unit = normalize_unit(_item_value(item, "unit"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(quantity):
+            totals[unit] += quantity
+
+    return " | ".join(
+        format_quantity(totals[unit], unit)
+        for unit in QUANTITY_UNITS
+        if totals[unit] > 0
+    ) or "0 pcs"
+
+
+def format_item_quantities(items: Any) -> str:
+    details = []
+    for item in items or []:
+        name = _item_value(item, "item_name") or _item_value(item, "name") or "Item"
+        quantity = _item_value(item, "quantity")
+        if quantity in (None, ""):
+            quantity = _item_value(item, "qty", 0)
+        unit = _item_value(item, "unit")
+        details.append(f"{str(name).strip() or 'Item'}: {format_quantity(quantity, unit)}")
+    return "; ".join(details)
+
+
 def is_valid_quantity(value: Any, unit: Any = "pcs") -> bool:
     try:
         quantity = float(value)

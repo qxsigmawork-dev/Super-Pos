@@ -4,6 +4,7 @@ HTML templates for generating receipts and invoices.
 import html
 from datetime import datetime
 from database.db_manager import get_shop_metadata
+from utils.quantity_units import format_quantity, format_quantity_totals, normalize_unit
 
 ASSETS_PATH = "assets/logo.png" # Assuming a fixed path relative to execution
 
@@ -29,20 +30,23 @@ def get_thermal_receipt_html(invoice_data: dict) -> str:
     
     items_html = ""
     line_total_sum = 0.0
-    for item in invoice_data.get("items", []):
+    items = invoice_data.get("items") or []
+    for item in items:
         name = html.escape(item.get('name', ''))
         # keep description compact for narrow receipts
         if len(name) > 32:
             name = name[:31] + "…"
-        qty = item.get('quantity', 0)
-        rate = item.get('price', 0.0)
-        total = float(item.get('total', item.get('price', 0) * item.get('qty', 1)) or 0.0)
+        qty = item.get('quantity', item.get('qty', 0))
+        unit = normalize_unit(item.get("unit"))
+        rate = float(item.get('price', item.get('unit_price', 0.0)) or 0.0)
+        total = float(item.get('total', rate * qty) or 0.0)
         line_total_sum += total
         items_html += f"""
         <tr>
-            <td width="15%" style="padding:2px 4px; text-align:center;">{qty:g}x</td>
-            <td width="50%" style="padding:2px 4px; text-align:left;">{name}</td>
-            <td width="35%" style="padding:2px 4px; text-align:right;">Rs {total:,.0f}</td>
+            <td width="18%" style="padding:2px 4px; text-align:center;">{html.escape(format_quantity(qty, unit))}</td>
+            <td width="38%" style="padding:2px 4px; text-align:left;">{name}</td>
+            <td width="20%" style="padding:2px 4px; text-align:right;">Rs {rate:,.2f}</td>
+            <td width="24%" style="padding:2px 4px; text-align:right;">Rs {total:,.2f}</td>
         </tr>
         """
 
@@ -169,17 +173,19 @@ def get_thermal_receipt_html(invoice_data: dict) -> str:
         <table width="100%" border="0" cellspacing="0" cellpadding="0">
             <thead>
                 <tr>
-                    <th width="15%">Qty</th>
-                    <th width="50%">Description</th>
-                    <th width="35%">Total</th>
+                    <th width="18%">Qty / Unit</th>
+                    <th width="38%">Description</th>
+                    <th width="20%">Unit Rate</th>
+                    <th width="24%">Line Total</th>
                 </tr>
             </thead>
             <tbody>
-                {items_html.replace('<tr>', '<tr>').replace('width:12%', 'width="15%"').replace('width:56%', 'width="50%"').replace('width:16%', 'width="17.5%"')}
+                {items_html}
             </tbody>
         </table>
         
         <div class="divider"></div>
+        <div class="bold">TOTAL QUANTITIES: {html.escape(format_quantity_totals(items))}</div>
         
         <table width="100%" border="0" cellspacing="0" cellpadding="0" class="totals-table">
             <tr class="grand-total">
@@ -215,9 +221,11 @@ def get_a5_invoice_html(invoice_data: dict) -> str:
 
     items_html = ""
     line_total_sum = 0.0
-    for i, item in enumerate(invoice_data.get("items", []), 1):
+    items = invoice_data.get("items") or []
+    for i, item in enumerate(items, 1):
         description = html.escape(item.get('name', ''))
         quantity = item.get('quantity', 0)
+        unit = normalize_unit(item.get("unit"))
         rate = item.get('price', 0.0)
         discount_amount = item.get('discount', 0.0)
         total = float(item.get('total', item.get('price', 0) * item.get('qty', 1)) or 0.0)
@@ -226,7 +234,7 @@ def get_a5_invoice_html(invoice_data: dict) -> str:
         <tr>
             <td>{i}</td>
             <td>{description}</td>
-            <td class=\"center\">{quantity:g}</td>
+            <td class=\"center\">{html.escape(format_quantity(quantity, unit))}</td>
             <td class=\"right\">{rate:,.2f}</td>
             <td class=\"right\">{discount_amount:,.2f}</td>
             <td class=\"right\">{total:,.2f}</td>
@@ -308,14 +316,17 @@ def get_a5_invoice_html(invoice_data: dict) -> str:
                             <tr>
                                 <th style="width: 4%;">#</th>
                                 <th>Description</th>
-                                <th class="center" style="width: 10%;">Qty</th>
-                                <th class="right" style="width: 15%;">Rate</th>
+                                <th class="center" style="width: 12%;">Qty / Unit</th>
+                                <th class="right" style="width: 15%;">Unit Rate</th>
                                 <th class="right" style="width: 15%;">Discount</th>
                                 <th class="right" style="width: 18%;">Total</th>
                             </tr>
                         </thead>
                         <tbody>{items_html}</tbody>
                     </table>
+                </div>
+                <div class="summary-box" style="margin-top:12px;">
+                    <strong>TOTAL QUANTITIES:</strong> {html.escape(format_quantity_totals(items))}
                 </div>
                 <div class="summary-wrapper">
                     <div class="summary-box">

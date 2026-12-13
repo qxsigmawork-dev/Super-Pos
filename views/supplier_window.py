@@ -6,6 +6,7 @@ from pathlib import Path
 
 from utils.db_path_resolver import get_resource_path
 from db_helper import DB_PATH
+from database.db_manager import DatabaseManager, ensure_supplier_name_schema
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QGroupBox, QMessageBox, QGridLayout, QTableWidget,
@@ -55,6 +56,7 @@ class SupplierWindow(QWidget):
                         FOREIGN KEY(supplier_id) REFERENCES suppliers(id) ON DELETE CASCADE
                     )
                 """)
+                ensure_supplier_name_schema(conn)
                 # Add opening balance if not exists in suppliers table
                 cursor.execute("PRAGMA table_info(suppliers)")
                 columns = [info[1] for info in cursor.fetchall()]
@@ -249,7 +251,13 @@ class SupplierWindow(QWidget):
         try:
             with sqlite3.connect(self.DB_FILE) as conn:
                 cursor = conn.cursor()
-                cursor.execute("SELECT * FROM suppliers WHERE id = ?", (self.selected_supplier_id,))
+                cursor.execute(
+                    """
+                    SELECT id, company_name, contact_person, phone, address, opening_balance
+                    FROM suppliers WHERE id = ?
+                    """,
+                    (self.selected_supplier_id,),
+                )
                 supplier_data = cursor.fetchone()
             
             if supplier_data:
@@ -322,20 +330,21 @@ class SupplierWindow(QWidget):
         self.ledger_table.setRowCount(0)
         
     def _add_supplier(self):
-        name = self.company_name_input.text()
+        name = self.company_name_input.text().strip()
         if not name:
             self._show_message("Input Error", "Company/Supplier Name is required.")
             return
         
         try:
             with sqlite3.connect(self.DB_FILE) as conn:
-                cursor = conn.cursor()
-                cursor.execute("""
-                    INSERT INTO suppliers (company_name, contact_person, phone, address, opening_balance)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (name, self.contact_person_input.text(), self.phone_input.text(), 
-                      self.address_input.text(), self.opening_balance_input.value()))
-                conn.commit()
+                DatabaseManager(connection=conn).add_supplier(
+                    name=name,
+                    company_name=name,
+                    contact_person=self.contact_person_input.text(),
+                    phone=self.phone_input.text(),
+                    address=self.address_input.text(),
+                    opening_balance=self.opening_balance_input.value(),
+                )
             self._show_message("Success", "Supplier added successfully.")
             self.load_suppliers()
         except sqlite3.Error as e:
@@ -344,18 +353,20 @@ class SupplierWindow(QWidget):
             
     def _update_supplier(self):
         if self.selected_supplier_id is None: return
-        name = self.company_name_input.text()
+        name = self.company_name_input.text().strip()
         if not name:
             self._show_message("Input Error", "Company/Supplier Name is required.")
             return
         try:
             with sqlite3.connect(self.DB_FILE) as conn:
-                cursor = conn.cursor()
-                cursor.execute("""
-                    UPDATE suppliers SET company_name=?, contact_person=?, phone=?, address=? WHERE id=?
-                """, (name, self.contact_person_input.text(), self.phone_input.text(), 
-                      self.address_input.text(), self.selected_supplier_id))
-                conn.commit()
+                DatabaseManager(connection=conn).update_supplier(
+                    self.selected_supplier_id,
+                    name=name,
+                    company_name=name,
+                    contact_person=self.contact_person_input.text(),
+                    phone=self.phone_input.text(),
+                    address=self.address_input.text(),
+                )
             self._show_message("Success", "Supplier updated successfully.")
             self.load_suppliers()
         except sqlite3.Error as e:

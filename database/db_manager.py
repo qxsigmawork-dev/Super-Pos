@@ -83,11 +83,50 @@ def auto_patch_database(target: Any = None) -> None:
         except Exception:
             pass
 
+        ensure_supplier_name_schema(conn)
         conn.commit()
         if should_close:
             conn.close()
     except Exception as e:
         print(f"[DB AUTO-PATCH] Warning during auto_patch_database: {e}")
+
+
+def ensure_supplier_name_schema(connection: sqlite3.Connection) -> None:
+    """Keep supplier name aliases available and backfill the required canonical name."""
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(suppliers)").fetchall()}
+    if not columns:
+        return
+
+    if "name" not in columns:
+        connection.execute("ALTER TABLE suppliers ADD COLUMN name TEXT NOT NULL DEFAULT ''")
+        columns.add("name")
+    if "company_name" not in columns:
+        connection.execute("ALTER TABLE suppliers ADD COLUMN company_name TEXT")
+        columns.add("company_name")
+
+    name_sources = [
+        f"NULLIF(TRIM({column}), '')"
+        for column in ("company_name", "supplier_name")
+        if column in columns
+    ]
+    if name_sources:
+        connection.execute(
+            "UPDATE suppliers SET name = COALESCE("
+            + ", ".join(["NULLIF(TRIM(name), '')", *name_sources, "''"])
+            + ") WHERE name IS NULL OR TRIM(name) = ''"
+        )
+
+    company_sources = [
+        f"NULLIF(TRIM({column}), '')"
+        for column in ("supplier_name", "name")
+        if column in columns
+    ]
+    if company_sources:
+        connection.execute(
+            "UPDATE suppliers SET company_name = COALESCE("
+            + ", ".join(["NULLIF(TRIM(company_name), '')", *company_sources, "''"])
+            + ") WHERE company_name IS NULL OR TRIM(company_name) = ''"
+        )
 
 
 class DatabaseManager:
@@ -339,6 +378,8 @@ class DatabaseManager:
         except Exception:
             pass
 
+        ensure_supplier_name_schema(self.connection)
+
         # 3. Customer balance columns
         self.ensure_customer_balance_columns()
         from utils.khata_reminders import ensure_khata_reminder_schema
@@ -348,6 +389,105 @@ class DatabaseManager:
         ensure_khata_reminder_schema(self.connection)
         ensure_user_permissions_schema(self.connection)
         ensure_garment_unit_schema(self.connection)
+
+    @staticmethod
+    def _resolve_supplier_name(
+        name: str | None = None,
+        company_name: str | None = None,
+        supplier_name: str | None = None,
+    ) -> str:
+        for candidate in (name, company_name, supplier_name):
+            resolved_name = str(candidate or "").strip()
+            if resolved_name:
+                return resolved_name
+        raise ValueError("Supplier name is required.")
+
+    def add_supplier(
+        self,
+        name: str | None = None,
+        *,
+        company_name: str | None = None,
+        supplier_name: str | None = None,
+        contact_person: str = "",
+        phone: str = "",
+        address: str = "",
+        opening_balance: float = 0.0,
+    ) -> int:
+        """Insert a supplier while populating every name alias supported by the schema."""
+        if self.connection is None:
+            raise RuntimeError("Database connection is not available.")
+        ensure_supplier_name_schema(self.connection)
+        resolved_name = self._resolve_supplier_name(name, company_name, supplier_name)
+        columns = {row[1] for row in self.connection.execute("PRAGMA table_info(suppliers)").fetchall()}
+        values: dict[str, Any] = {
+            column: resolved_name
+            for column in ("name", "company_name", "supplier_name")
+            if column in columns
+        }
+        values.update(
+            {
+                column: value
+                for column, value in (
+                    ("contact_person", contact_person),
+                    ("phone", phone),
+                    ("address", address),
+                    ("opening_balance", opening_balance),
+                )
+                if column in columns
+            }
+        )
+        if not values:
+            raise sqlite3.OperationalError("Suppliers table is not initialized.")
+
+        column_names = ", ".join(values)
+        placeholders = ", ".join("?" for _ in values)
+        cursor = self.connection.execute(
+            f"INSERT INTO suppliers ({column_names}) VALUES ({placeholders})",
+            tuple(values.values()),
+        )
+        return int(cursor.lastrowid)
+
+    def update_supplier(
+        self,
+        supplier_id: int,
+        name: str | None = None,
+        *,
+        company_name: str | None = None,
+        supplier_name: str | None = None,
+        contact_person: str | None = None,
+        phone: str | None = None,
+        address: str | None = None,
+    ) -> None:
+        """Update a supplier while keeping the schema's name aliases in sync."""
+        if self.connection is None:
+            raise RuntimeError("Database connection is not available.")
+        ensure_supplier_name_schema(self.connection)
+        resolved_name = self._resolve_supplier_name(name, company_name, supplier_name)
+        columns = {row[1] for row in self.connection.execute("PRAGMA table_info(suppliers)").fetchall()}
+        values: dict[str, Any] = {
+            column: resolved_name
+            for column in ("name", "company_name", "supplier_name")
+            if column in columns
+        }
+        values.update(
+            {
+                column: value
+                for column, value in (
+                    ("contact_person", contact_person),
+                    ("phone", phone),
+                    ("address", address),
+                )
+                if column in columns and value is not None
+            }
+        )
+        if not values:
+            raise sqlite3.OperationalError("Suppliers table is not initialized.")
+
+        assignments = ", ".join(f"{column} = ?" for column in values)
+        self.connection.execute(
+            f"UPDATE suppliers SET {assignments} WHERE id = ?",
+            (*values.values(), supplier_id),
+        )
 
     def ensure_customer_balance_columns(self) -> None:
         """Create or migrate any customer balance columns used across the app."""

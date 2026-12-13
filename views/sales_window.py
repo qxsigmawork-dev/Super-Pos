@@ -52,6 +52,7 @@ from utils.quantity_units import (
     UNIT_LABELS,
     ensure_garment_unit_schema,
     format_quantity,
+    format_item_quantities,
     format_quantity_number,
     is_valid_quantity,
     normalize_unit,
@@ -2141,7 +2142,11 @@ class SalesWindow(QWidget):
                 
                 if khata:
                     debit_amount, credit_amount = self.build_customer_ledger_entry(net, paid_amount)
-                    description = f"Bill #{invoice} (Total: {net:,.2f}, Paid: {paid_amount:,.2f})"
+                    item_details = format_item_quantities(items)
+                    description = (
+                        f"Bill #{invoice} (Total: {net:,.2f}, Paid: {paid_amount:,.2f})"
+                        + (f"; Items: {item_details}" if item_details else "")
+                    )
                     self.connection.execute(
                         "INSERT INTO customer_ledger(customer_id,transaction_date,invoice_no,debit,credit,note,description) VALUES(?,?,?,?,?,?,?)",
                         (customer_id, timestamp, invoice, debit_amount, credit_amount, description, description),

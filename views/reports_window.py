@@ -9,7 +9,7 @@ from pathlib import Path
 
 from utils.db_path_resolver import get_resource_path
 from db_helper import DB_PATH
-from utils.quantity_units import normalize_unit
+from utils.quantity_units import format_quantity, format_quantity_totals, normalize_unit
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
     QLabel, QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
@@ -615,9 +615,10 @@ class ReportsWindow(QWidget):
         header_layout.addWidget(QLabel(f"Grand Total: Rs. {float(sale.get('grand_total') or sale.get('net_total') or sale.get('amount') or 0):,.2f}"), 2, 0)
         header_layout.addWidget(QLabel(f"Credit Amount: Rs. {float(sale.get('credit_amount') or 0):,.2f}"), 2, 1)
         layout.addLayout(header_layout)
+        layout.addWidget(QLabel(f"Total Quantities: {format_quantity_totals(items)}"))
 
         preview_table = QTableWidget(0, 7)
-        preview_table.setHorizontalHeaderLabels(["Item Name", "Quantity", "Unit Price", "Discount %", "Discount Rs", "Total", "Unit"])
+        preview_table.setHorizontalHeaderLabels(["Item Name", "Quantity / Unit", "Unit Rate", "Discount %", "Discount Rs", "Line Total", "Unit"])
         preview_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         preview_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -625,7 +626,7 @@ class ReportsWindow(QWidget):
         for row_idx, item in enumerate(items):
             preview_table.insertRow(row_idx)
             preview_table.setItem(row_idx, 0, QTableWidgetItem(str(item['item_name'])))
-            preview_table.setItem(row_idx, 1, QTableWidgetItem(str(item['quantity'])))
+            preview_table.setItem(row_idx, 1, QTableWidgetItem(format_quantity(item['quantity'], item['unit'])))
             preview_table.setItem(row_idx, 2, QTableWidgetItem(f"Rs. {float(item['unit_price'] or 0):,.2f}"))
             discount_pct = float(item.get('discount_percent') or 0.0)
             preview_table.setItem(row_idx, 3, QTableWidgetItem(f"{discount_pct:.2f}%"))

@@ -3,9 +3,12 @@ import sqlite3
 from database.db_manager import DatabaseManager
 from views.a5_invoice_printer import _receipt_item_price_and_discount
 from views.thermal_printer import generate_thermal_receipt_html
+from utils import html_templates
 from utils.quantity_units import (
     ensure_garment_unit_schema,
+    format_item_quantities,
     format_quantity,
+    format_quantity_totals,
     is_valid_quantity,
     normalize_unit,
 )
@@ -20,6 +23,19 @@ def test_units_normalize_format_and_validate_quantities():
     assert not is_valid_quantity(2.5, "pcs")
     assert is_valid_quantity(2.375, "gaz")
     assert not is_valid_quantity(2.3751, "gaz")
+
+
+def test_quantity_summaries_keep_pieces_meters_and_gaz_separate():
+    items = [
+        {"name": "Buttons", "quantity": 3, "unit": "pcs"},
+        {"item_name": "Cotton", "quantity": 1.25, "unit": "meter"},
+        {"name": "Lining", "qty": 0.5, "unit": "gaz"},
+    ]
+
+    assert format_quantity_totals(items) == "3 pcs | 1.25 meter | 0.5 gaz"
+    assert format_item_quantities(items) == (
+        "Buttons: 3 pcs; Cotton: 1.25 meter; Lining: 0.5 gaz"
+    )
 
 
 def test_invoice_and_thermal_receipt_render_line_units():
@@ -43,6 +59,28 @@ def test_invoice_and_thermal_receipt_render_line_units():
     )
     assert "1.25 meter" in receipt
     assert "QTY / UNIT" in receipt
+    assert "UNIT RATE" in receipt
+    assert "TOTAL QUANTITIES: 1.25 meter" in receipt
+
+
+def test_legacy_invoice_templates_include_unit_rate_and_quantity_totals(monkeypatch):
+    monkeypatch.setattr(html_templates, "get_shop_metadata", lambda: {})
+    invoice = {
+        "items": [
+            {"name": "Cotton", "quantity": 1.25, "unit": "meter", "price": 80, "total": 100},
+            {"name": "Buttons", "quantity": 3, "unit": "pcs", "price": 20, "total": 60},
+        ],
+    }
+
+    thermal = html_templates.get_thermal_receipt_html(invoice)
+    a5 = html_templates.get_a5_invoice_html(invoice)
+
+    assert "TOTAL QUANTITIES: 3 pcs | 1.25 meter" in thermal
+    assert "TOTAL QUANTITIES:" in a5
+    for template in (thermal, a5):
+        assert "1.25 meter" in template
+        assert "3 pcs" in template
+        assert "Unit Rate" in template
 
 
 def test_unit_migration_preserves_existing_stock_and_sale_rows():
