@@ -39,6 +39,7 @@ from services.update_service import (
     is_newer_version,
     launch_windows_updater,
     load_app_metadata,
+    select_release_asset,
 )
 
 try:
@@ -1195,6 +1196,12 @@ class SystemSettingsWindow(QWidget):
             return
 
         self._latest_channel_release = release
+        selected_asset = None
+        if self._current_app_version is not None:
+            selected_asset = select_release_asset(
+                release,
+                self._current_app_version,
+            )
         self.latest_release_version_label.setText(
             f"{release.version} ({release.tag_name})"
         )
@@ -1225,14 +1232,15 @@ class SystemSettingsWindow(QWidget):
 
         self.install_update_button.setVisible(True)
         can_install = (
-            release.asset is not None
+            selected_asset is not None
             and os.name == "nt"
             and getattr(sys, "frozen", False)
         )
         self.install_update_button.setEnabled(can_install)
-        if release.asset is None:
+        if selected_asset is None:
             self.update_status_label.setText(
-                "A newer matching release exists, but it has no .zip release asset."
+                "A newer matching release exists, but it has no full release ZIP "
+                "or patch for this installed version."
             )
         elif not can_install:
             self.update_status_label.setText(
@@ -1240,9 +1248,18 @@ class SystemSettingsWindow(QWidget):
                 "packaged Windows application."
             )
         else:
+            if selected_asset.base_version is not None:
+                self.install_update_button.setText("Install Patch Update")
+                update_description = (
+                    f"A small patch for version {selected_asset.base_version} is "
+                    "available. "
+                )
+            else:
+                self.install_update_button.setText("Install Update")
+                update_description = "A full release package is available. "
             self.update_status_label.setText(
-                "A newer matching release is available. Choose Install Update to "
-                "download it, back up the database, and apply it."
+                update_description
+                + "Choose Install to download it, back up the database, and apply it."
             )
 
     def _handle_release_check_error(self, message: str):
@@ -1253,14 +1270,21 @@ class SystemSettingsWindow(QWidget):
 
     def _install_available_update(self):
         release = self._latest_channel_release
-        if release is None or release.asset is None:
+        asset = (
+            select_release_asset(release, self._current_app_version)
+            if release is not None and self._current_app_version is not None
+            else None
+        )
+        if release is None or asset is None:
             self.update_status_label.setText("No installable matching release is selected.")
             return
+        package_type = "patch" if asset.base_version is not None else "full"
         answer = QMessageBox.question(
             self,
             "Install Application Update",
-            f"Download and install this {self._update_channel} update? A verified local database "
-            "backup will be created before application files are replaced.",
+            f"Download and install this {self._update_channel} {package_type} update? "
+            "A verified local database backup will be created before application "
+            "files are replaced.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
@@ -1272,7 +1296,7 @@ class SystemSettingsWindow(QWidget):
         )
         download_directory = local_app_data / "SuperPOS" / "updates"
         archive_path = download_directory / (
-            f"SuperPOS_{self._update_channel}_v{release.version}.zip"
+            f"SuperPOS_{self._update_channel}_v{release.version}_{package_type}.zip"
         )
         try:
             download_directory.mkdir(parents=True, exist_ok=True)
@@ -1288,10 +1312,10 @@ class SystemSettingsWindow(QWidget):
         self.update_progress_bar.setRange(0, 0)
         self.update_progress_bar.setVisible(True)
         self.update_status_label.setText(
-            f"Downloading {release.asset.name} from {release.tag_name}..."
+            f"Downloading {asset.name} from {release.tag_name}..."
         )
         worker = ReleaseDownloadWorker(
-            release.asset,
+            asset,
             archive_path,
             release.version,
             self._update_channel,

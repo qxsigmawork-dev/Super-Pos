@@ -52,6 +52,7 @@ class ReleaseAsset:
     name: str
     url: str
     size: int | None
+    base_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,13 @@ class ChannelRelease:
     notes: str
     page_url: str
     asset: ReleaseAsset | None
+    patch_assets: tuple[ReleaseAsset, ...] = ()
+
+
+@dataclass(frozen=True)
+class ValidatedUpdateArchive:
+    kind: str
+    base_version: str | None = None
 
 
 def validate_channel(channel: str) -> str:
@@ -123,10 +131,10 @@ def _release_asset(
     release: dict,
     version: Version,
     channel: str,
-) -> ReleaseAsset | None:
+) -> tuple[ReleaseAsset | None, tuple[ReleaseAsset, ...]]:
     assets = release.get("assets", [])
     if not isinstance(assets, list):
-        return None
+        return None, ()
 
     zip_assets = [
         asset for asset in assets
@@ -136,19 +144,35 @@ def _release_asset(
         and isinstance(asset.get("browser_download_url"), str)
     ]
     if not zip_assets:
-        return None
+        return None, ()
 
     expected_name = f"SuperPOS_{channel}_v{version}.zip".casefold()
-    zip_assets.sort(
-        key=lambda asset: asset["name"].casefold() != expected_name
+
+    def create_asset(asset: dict, base_version: str | None = None) -> ReleaseAsset:
+        size = asset.get("size")
+        return ReleaseAsset(
+            name=asset["name"],
+            url=asset["browser_download_url"],
+            size=size if isinstance(size, int) and size >= 0 else None,
+            base_version=base_version,
+        )
+
+    full_assets = [
+        asset for asset in zip_assets
+        if asset["name"].casefold() == expected_name
+    ]
+    full_asset = create_asset(full_assets[0]) if full_assets else None
+    patch_pattern = re.compile(
+        rf"SuperPOS_{re.escape(channel)}_patch_v{re.escape(str(version))}"
+        r"_from_v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\.zip\Z",
+        re.IGNORECASE,
     )
-    selected = zip_assets[0]
-    size = selected.get("size")
-    return ReleaseAsset(
-        name=selected["name"],
-        url=selected["browser_download_url"],
-        size=size if isinstance(size, int) and size >= 0 else None,
-    )
+    patch_assets = []
+    for asset in zip_assets:
+        match = patch_pattern.fullmatch(asset["name"])
+        if match:
+            patch_assets.append(create_asset(asset, match.group(1)))
+    return full_asset, tuple(patch_assets)
 
 
 def _request_releases_page(page: int) -> list:
@@ -204,13 +228,26 @@ def get_latest_release(
         return None
     version, release = max(matches, key=lambda match: match[0])
     tag_name = release["tag_name"]
+    full_asset, patch_assets = _release_asset(release, version, channel)
     return ChannelRelease(
         tag_name=tag_name,
         version=str(version),
         notes=str(release.get("body") or ""),
         page_url=str(release.get("html_url") or ""),
-        asset=_release_asset(release, version, channel),
+        asset=full_asset,
+        patch_assets=patch_assets,
     )
+
+
+def select_release_asset(
+    release: ChannelRelease,
+    installed_version: str,
+) -> ReleaseAsset | None:
+    """Prefer a patch exactly based on this installation, else use the full ZIP."""
+    for patch in release.patch_assets:
+        if patch.base_version == installed_version:
+            return patch
+    return release.asset
 
 
 def is_newer_version(latest_version: str, current_version: str) -> bool:
@@ -284,7 +321,12 @@ def download_release_asset(
                 f"The downloaded archive size ({received}) does not match "
                 f"the release asset size ({asset.size})."
             )
-        _validate_update_archive(partial, expected_version, expected_channel)
+        _validate_update_archive(
+            partial,
+            expected_version,
+            expected_channel,
+            asset.base_version,
+        )
         os.replace(partial, target)
         return target
     except (http.client.HTTPException, OSError, UpdateError) as error:
@@ -300,10 +342,11 @@ def download_release_asset(
 
 
 def _validate_update_archive(
-    archive_path: Path,
+    archive_path: str | Path,
     expected_version: str,
     expected_channel: str,
-) -> None:
+    expected_base_version: str | None = None,
+) -> ValidatedUpdateArchive:
     protected_names = _USER_DATA_NAMES | {"whatsapp_auth"}
     try:
         expected = Version(expected_version)
@@ -313,23 +356,22 @@ def _validate_update_archive(
     try:
         with zipfile.ZipFile(archive_path) as archive:
             names = set()
+            entries = {}
+            casefolded_names = set()
             version_files = []
             uncompressed_size = 0
             for entry in archive.infolist():
                 archive_name = entry.filename.replace("\\", "/")
+                _validate_archive_path(archive_name)
                 posix_path = PurePosixPath(archive_name)
-                windows_path = PureWindowsPath(archive_name)
-                if (
-                    posix_path.is_absolute()
-                    or windows_path.is_absolute()
-                    or windows_path.drive
-                    or ".." in posix_path.parts
-                ):
-                    raise UpdateError("The update archive contains an unsafe path.")
                 parts = tuple(part.casefold() for part in posix_path.parts)
                 if (
                     any(part in protected_names for part in parts)
                     or "auth_info_baileys" in parts
+                    or any(
+                        part.endswith((".db", ".sqlite", ".sqlite3"))
+                        for part in parts
+                    )
                 ):
                     raise UpdateError(
                         "The update archive contains user data that must not be "
@@ -341,16 +383,23 @@ def _validate_update_archive(
                         "The expanded update archive exceeds the 8 GB safety limit."
                     )
                 if not entry.is_dir():
-                    names.add(archive_name.rstrip("/"))
+                    normalized_name = archive_name.rstrip("/")
+                    names.add(normalized_name)
+                    if normalized_name in entries:
+                        raise UpdateError(
+                            "The update archive contains duplicate file paths."
+                        )
+                    if normalized_name.casefold() in casefolded_names:
+                        raise UpdateError(
+                            "The update archive contains case-conflicting file paths."
+                        )
+                    casefolded_names.add(normalized_name.casefold())
+                    entries[normalized_name] = entry
                     if archive_name.casefold() in {
                         "app_version.json",
                         "_internal/app_version.json",
                     }:
                         version_files.append(entry)
-            if "Super_POS.exe" not in names:
-                raise UpdateError(
-                    "The update archive does not contain Super_POS.exe at its root."
-                )
             if len(version_files) != 1 or version_files[0].file_size > 16 * 1024:
                 raise UpdateError(
                     "The update archive is missing valid channel version metadata."
@@ -376,10 +425,104 @@ def _validate_update_archive(
                 raise UpdateError(
                     "The update archive does not match the selected channel release."
                 )
+            manifest_entry = entries.get("_superpos_patch.json")
+            if manifest_entry is None:
+                if "Super_POS.exe" not in names:
+                    raise UpdateError(
+                        "The full update archive does not contain Super_POS.exe at its root."
+                    )
+                if expected_base_version is not None:
+                    raise UpdateError(
+                        "The selected patch asset contains a full release archive."
+                    )
+                return ValidatedUpdateArchive("full")
+
+            if manifest_entry.file_size > 1024 * 1024:
+                raise UpdateError("The patch manifest is larger than the allowed limit.")
+            try:
+                manifest = json.loads(
+                    archive.read(manifest_entry).decode("utf-8-sig")
+                )
+                base_version = manifest["base_version"]
+                parsed_base_version = Version(base_version)
+            except (
+                KeyError,
+                TypeError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                InvalidVersion,
+            ) as error:
+                raise UpdateError("The patch manifest is invalid.") from error
+            if (
+                not isinstance(manifest, dict)
+                or manifest.get("format") != "superpos-patch"
+                or manifest.get("schema") != 1
+                or manifest.get("channel") != expected_channel
+                or manifest.get("version") != expected_version
+                or not isinstance(base_version, str)
+                or not _STABLE_VERSION_PATTERN.fullmatch(base_version)
+                or parsed_base_version >= expected
+                or (
+                    expected_base_version is not None
+                    and base_version != expected_base_version
+                )
+            ):
+                raise UpdateError("The patch manifest does not match this release.")
+
+            changed = manifest.get("files")
+            deleted = manifest.get("delete")
+            if (
+                not isinstance(changed, list)
+                or not isinstance(deleted, list)
+                or any(not isinstance(item, str) for item in changed + deleted)
+            ):
+                raise UpdateError("The patch manifest has invalid file lists.")
+            changed_names = [_validate_archive_path(name) for name in changed]
+            deleted_names = [_validate_archive_path(name) for name in deleted]
+            if (
+                len(changed_names) != len(set(changed_names))
+                or len(deleted_names) != len(set(deleted_names))
+                or set(changed_names) & set(deleted_names)
+                or "_superpos_patch.json" in {
+                    name.casefold() for name in changed_names + deleted_names
+                }
+                or set(names) != set(changed_names) | {"_superpos_patch.json"}
+            ):
+                raise UpdateError("Patch archive contents do not match its manifest.")
+            if not any(
+                name.casefold() in {"app_version.json", "_internal/app_version.json"}
+                for name in changed_names
+            ):
+                raise UpdateError("The patch does not update app version metadata.")
+            return ValidatedUpdateArchive("patch", str(parsed_base_version))
     except zipfile.BadZipFile as error:
         raise UpdateError("The downloaded release asset is not a valid ZIP archive.") from error
     except OSError as error:
         raise UpdateError(f"Could not validate the downloaded update archive: {error}") from error
+
+
+def _validate_archive_path(archive_name: str) -> str:
+    normalized_name = archive_name.replace("\\", "/")
+    posix_path = PurePosixPath(normalized_name)
+    windows_path = PureWindowsPath(normalized_name)
+    if (
+        not posix_path.parts
+        or posix_path.is_absolute()
+        or windows_path.is_absolute()
+        or windows_path.drive
+        or ".." in posix_path.parts
+    ):
+        raise UpdateError("The update archive contains an unsafe path.")
+    parts = tuple(part.casefold() for part in posix_path.parts)
+    if (
+        any(part in _USER_DATA_NAMES for part in parts)
+        or any(part in {"auth_info_baileys", "whatsapp_auth"} for part in parts)
+        or any(part.endswith((".db", ".sqlite", ".sqlite3")) for part in parts)
+    ):
+        raise UpdateError(
+            "The update archive contains user data that must not be distributed."
+        )
+    return posix_path.as_posix()
 
 
 def create_database_update_backup(
@@ -447,7 +590,18 @@ def launch_windows_updater(
     backup = Path(database_backup_path).resolve()
     if not archive.is_file() or not backup.is_file():
         raise UpdateError("The update archive or database backup is missing.")
-    _validate_update_archive(archive, expected_version, expected_channel)
+    validated = _validate_update_archive(
+        archive, expected_version, expected_channel
+    )
+    expected_base_version = ""
+    if validated.kind == "patch":
+        installed_version = load_app_metadata().version
+        if installed_version != validated.base_version:
+            raise UpdateError(
+                f"This patch requires version {validated.base_version}; "
+                f"the installed version is {installed_version}. Use the full release."
+            )
+        expected_base_version = validated.base_version or ""
 
     helper_sources = (
         Path(get_resource_path("updater.bat")),
@@ -477,6 +631,7 @@ def launch_windows_updater(
             str(app_directory),
             str(backup),
             expected_version,
+            expected_base_version,
             expected_channel,
         ]
         creation_flags = (

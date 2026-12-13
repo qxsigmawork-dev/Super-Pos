@@ -1,7 +1,7 @@
 @echo off
 setlocal
 
-if "%~6"=="" exit /b 2
+if "%~7"=="" exit /b 2
 powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass ^
   -File "%~dp0updater.ps1" ^
   -ProcessId "%~1" ^
@@ -9,5 +9,6 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass ^
   -InstallDirectory "%~3" ^
   -DatabaseBackupPath "%~4" ^
   -ExpectedVersion "%~5" ^
-  -ExpectedChannel "%~6"
+  -ExpectedBaseVersion "%~6" ^
+  -ExpectedChannel "%~7"
 exit /b %ERRORLEVEL%

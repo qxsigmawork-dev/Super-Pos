@@ -17,6 +17,7 @@ from services.update_service import (
     is_newer_version,
     load_app_metadata,
     load_app_version,
+    select_release_asset,
 )
 
 
@@ -70,6 +71,11 @@ def test_release_lookup_isolated_by_configured_channel(monkeypatch):
             notes="Garments-only changes",
             assets=[
                 {
+                    "name": "SuperPOS_garments_patch_v2.1.0_from_v1.9.0.zip",
+                    "browser_download_url": "https://github.com/qxsigmawork-dev/Super-Pos/releases/download/garments-v2.1.0/patch.zip",
+                    "size": 20,
+                },
+                {
                     "name": "generic.zip",
                     "browser_download_url": "https://github.com/qxsigmawork-dev/Super-Pos/releases/download/garments-v2.1.0/generic.zip",
                     "size": 20,
@@ -106,6 +112,9 @@ def test_release_lookup_isolated_by_configured_channel(monkeypatch):
     assert latest.notes == "Garments-only changes"
     assert latest.asset is not None
     assert latest.asset.name == "SuperPOS_garments_v2.1.0.zip"
+    assert latest.patch_assets[0].base_version == "1.9.0"
+    assert select_release_asset(latest, "1.9.0") == latest.patch_assets[0]
+    assert select_release_asset(latest, "1.8.0") == latest.asset
     assert latest_main is not None
     assert latest_main.tag_name == "main-v99.0.0"
     assert latest_main.asset is not None
@@ -263,6 +272,71 @@ def test_download_rejects_non_github_asset_and_user_data_archive(monkeypatch, tm
             tmp_path / "wrong-channel.zip",
             expected_version="2.0.0",
             expected_channel="garments",
+        )
+
+
+def test_patch_archive_validation_checks_base_and_payload_manifest(tmp_path):
+    archive_path = tmp_path / "patch.zip"
+    manifest = {
+        "format": "superpos-patch",
+        "schema": 1,
+        "channel": "garments",
+        "base_version": "1.9.0",
+        "version": "2.1.0",
+        "files": ["_internal/app_version.json", "_internal/new_module.dat"],
+        "delete": ["_internal/old_module.dat"],
+    }
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("_superpos_patch.json", json.dumps(manifest))
+        archive.writestr(
+            "_internal/app_version.json",
+            '{"version":"2.1.0","channel":"garments"}',
+        )
+        archive.writestr("_internal/new_module.dat", b"new")
+
+    validated = update_service._validate_update_archive(
+        archive_path,
+        "2.1.0",
+        "garments",
+        "1.9.0",
+    )
+    assert validated.kind == "patch"
+    assert validated.base_version == "1.9.0"
+
+    with pytest.raises(UpdateError, match="does not match"):
+        update_service._validate_update_archive(
+            archive_path,
+            "2.1.0",
+            "garments",
+            "1.8.0",
+        )
+
+
+def test_patch_archive_rejects_protected_paths_and_manifest_mismatches(tmp_path):
+    archive_path = tmp_path / "unsafe-patch.zip"
+    manifest = {
+        "format": "superpos-patch",
+        "schema": 1,
+        "channel": "garments",
+        "base_version": "1.9.0",
+        "version": "2.1.0",
+        "files": ["_internal/app_version.json", "super_pos.db"],
+        "delete": [],
+    }
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("_superpos_patch.json", json.dumps(manifest))
+        archive.writestr(
+            "_internal/app_version.json",
+            '{"version":"2.1.0","channel":"garments"}',
+        )
+        archive.writestr("super_pos.db", b"database")
+
+    with pytest.raises(UpdateError, match="user data"):
+        update_service._validate_update_archive(
+            archive_path,
+            "2.1.0",
+            "garments",
+            "1.9.0",
         )
 
 

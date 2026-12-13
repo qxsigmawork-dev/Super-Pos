@@ -11,6 +11,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ExpectedVersion,
     [Parameter(Mandatory = $true)]
+    [string]$ExpectedBaseVersion,
+    [Parameter(Mandatory = $true)]
     [string]$ExpectedChannel
 )
 
@@ -63,7 +65,11 @@ function Is-ProtectedPath([string]$RelativePath) {
         "token.json"
     )
     return ($protectedNames -contains $leaf) -or
-        ($segments -contains "auth_info_baileys")
+        ($segments -contains "auth_info_baileys") -or
+        ($segments -contains "whatsapp_auth") -or
+        $leaf.EndsWith(".db") -or
+        $leaf.EndsWith(".sqlite") -or
+        $leaf.EndsWith(".sqlite3")
 }
 
 try {
@@ -97,6 +103,9 @@ try {
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
     try {
         $stageRoot = [System.IO.Path]::GetFullPath($stageDirectory).TrimEnd('\') + '\'
+        $archivePaths = [System.Collections.Generic.HashSet[string]]::new(
+            [System.StringComparer]::OrdinalIgnoreCase
+        )
         foreach ($entry in $zip.Entries) {
             $candidate = [System.IO.Path]::GetFullPath(
                 [System.IO.Path]::Combine($stageDirectory, $entry.FullName)
@@ -106,6 +115,10 @@ try {
                 [System.StringComparison]::OrdinalIgnoreCase
             )) {
                 throw "The update archive contains an unsafe path."
+            }
+            if (-not [string]::IsNullOrEmpty($entry.Name) -and
+                -not $archivePaths.Add(($entry.FullName -replace '\\', '/'))) {
+                throw "The update archive contains duplicate or case-conflicting paths."
             }
         }
         $versionEntry = $zip.GetEntry("_internal/app_version.json")
@@ -126,21 +139,113 @@ try {
             $versionMetadata.version -cne $ExpectedVersion) {
             throw "The update archive does not match the selected release channel and version."
         }
+
+        $patchEntry = $zip.GetEntry("_superpos_patch.json")
+        if ($null -ne $patchEntry) {
+            if ($patchEntry.Length -gt 1048576) {
+                throw "The patch manifest is larger than the allowed limit."
+            }
+            $reader = [System.IO.StreamReader]::new($patchEntry.Open())
+            try {
+                $patchManifest = $reader.ReadToEnd() | ConvertFrom-Json
+            }
+            finally {
+                $reader.Dispose()
+            }
+            if ($patchManifest.format -cne "superpos-patch" -or
+                $patchManifest.schema -ne 1 -or
+                $patchManifest.channel -cne $ExpectedChannel -or
+                $patchManifest.version -cne $ExpectedVersion -or
+                $patchManifest.base_version -cne $ExpectedBaseVersion -or
+                [string]::IsNullOrWhiteSpace($ExpectedBaseVersion)) {
+                throw "The patch manifest does not match this installation and release."
+            }
+            $patchFiles = @($patchManifest.files)
+            $patchDeletes = @($patchManifest.delete)
+            if ($patchFiles.Count -eq 0 -or
+                @($patchFiles | Where-Object { $_ -isnot [string] }).Count -gt 0 -or
+                @($patchDeletes | Where-Object { $_ -isnot [string] }).Count -gt 0) {
+                throw "The patch manifest file lists are invalid."
+            }
+            $actualFiles = @(
+                $zip.Entries |
+                    Where-Object { -not [string]::IsNullOrEmpty($_.Name) } |
+                    ForEach-Object { $_.FullName -replace '\\', '/' } |
+                    Where-Object { $_ -cne "_superpos_patch.json" } |
+                    Sort-Object -Unique
+            )
+            $actualEntryCount = @(
+                $zip.Entries |
+                    Where-Object {
+                        -not [string]::IsNullOrEmpty($_.Name) -and
+                        $_.FullName -cne "_superpos_patch.json"
+                    }
+            ).Count
+            $listedFiles = @($patchFiles | ForEach-Object { $_ -replace '\\', '/' } | Sort-Object -Unique)
+            if ($actualEntryCount -ne $actualFiles.Count -or
+                $patchFiles.Count -ne $listedFiles.Count -or
+                $actualFiles.Count -ne $listedFiles.Count -or
+                (Compare-Object $actualFiles $listedFiles -CaseSensitive)) {
+                throw "Patch archive contents do not match its manifest."
+            }
+            foreach ($relativePath in @($patchFiles) + @($patchDeletes)) {
+                if ([string]::IsNullOrWhiteSpace($relativePath) -or
+                    [System.IO.Path]::IsPathRooted($relativePath) -or
+                    ($relativePath -split '[\\/]') -contains '..' -or
+                    (Is-ProtectedPath $relativePath)) {
+                    throw "The patch manifest contains an unsafe or protected path."
+                }
+            }
+            $installedMetadataPath = Join-Path $InstallDirectory "_internal\app_version.json"
+            if (-not (Test-Path -LiteralPath $installedMetadataPath -PathType Leaf)) {
+                $installedMetadataPath = Join-Path $InstallDirectory "app_version.json"
+            }
+            if (-not (Test-Path -LiteralPath $installedMetadataPath -PathType Leaf)) {
+                throw "Could not read the installed app version for this patch."
+            }
+            $installedMetadata = Get-Content -LiteralPath $installedMetadataPath -Raw |
+                ConvertFrom-Json
+            if ($installedMetadata.channel -cne $ExpectedChannel -or
+                $installedMetadata.version -cne $ExpectedBaseVersion) {
+                throw "This patch requires installed version $ExpectedBaseVersion."
+            }
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($ExpectedBaseVersion)) {
+            throw "A patch was selected, but the downloaded archive is a full release."
+        }
     }
     finally {
         $zip.Dispose()
     }
 
     Expand-Archive -LiteralPath $ArchivePath -DestinationPath $stageDirectory -Force
-    if (-not (Test-Path -LiteralPath (Join-Path $stageDirectory "Super_POS.exe") -PathType Leaf)) {
+    $isPatch = Test-Path -LiteralPath (Join-Path $stageDirectory "_superpos_patch.json") -PathType Leaf
+    if (-not $isPatch -and
+        -not (Test-Path -LiteralPath (Join-Path $stageDirectory "Super_POS.exe") -PathType Leaf)) {
         throw "The archive does not contain a Super_POS.exe application."
     }
 
     $installRoot = [System.IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\') + '\'
     $stagePrefix = [System.IO.Path]::GetFullPath($stageDirectory).TrimEnd('\') + '\'
-    $files = Get-ChildItem -LiteralPath $stageDirectory -File -Recurse -Force
+    if ($isPatch) {
+        $patchManifest = Get-Content -LiteralPath (Join-Path $stageDirectory "_superpos_patch.json") -Raw |
+            ConvertFrom-Json
+        $files = @($patchManifest.files | ForEach-Object {
+            Join-Path $stageDirectory ($_ -replace '/', '\')
+        })
+    }
+    else {
+        $files = Get-ChildItem -LiteralPath $stageDirectory -File -Recurse -Force
+    }
     foreach ($file in $files) {
-        $relativePath = $file.FullName.Substring($stagePrefix.Length)
+        if ($isPatch) {
+            $relativePath = ([string]$file).Substring($stagePrefix.Length)
+            $sourceFile = [string]$file
+        }
+        else {
+            $relativePath = $file.FullName.Substring($stagePrefix.Length)
+            $sourceFile = $file.FullName
+        }
         if (Is-ProtectedPath $relativePath) {
             continue
         }
@@ -169,7 +274,36 @@ try {
             BackupFile = $backupFile
             Existed = $existed
         })
-        Copy-Item -LiteralPath $file.FullName -Destination $destination -Force
+        Copy-Item -LiteralPath $sourceFile -Destination $destination -Force
+    }
+
+    if ($isPatch) {
+        foreach ($relativePath in $patchManifest.delete) {
+            if (Is-ProtectedPath $relativePath) {
+                throw "The patch attempted to delete protected user data."
+            }
+            $destination = [System.IO.Path]::GetFullPath(
+                [System.IO.Path]::Combine($InstallDirectory, $relativePath)
+            )
+            if (-not $destination.StartsWith(
+                $installRoot,
+                [System.StringComparison]::OrdinalIgnoreCase
+            )) {
+                throw "The patch contains a deletion outside the installation directory."
+            }
+            if (Test-Path -LiteralPath $destination -PathType Leaf) {
+                $backupFile = Join-Path $rollbackDirectory $relativePath
+                $backupDirectory = Split-Path -Parent $backupFile
+                New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
+                Copy-Item -LiteralPath $destination -Destination $backupFile -Force
+                $changes.Add([pscustomobject]@{
+                    Destination = $destination
+                    BackupFile = $backupFile
+                    Existed = $true
+                })
+                Remove-Item -LiteralPath $destination -Force
+            }
+        }
     }
 
     $updatedExecutable = Join-Path $InstallDirectory "Super_POS.exe"
